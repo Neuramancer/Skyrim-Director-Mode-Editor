@@ -1,0 +1,300 @@
+// Director Editor 0.3 - separate from the Director Recorder. Reads .dmz recordings, plays the recorded camera back in game.
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <zlib.h>
+
+#include "RE/Skyrim.h"
+#include "SKSE/SKSE.h"
+#include "SKSEMenuFramework.h"
+
+namespace {
+    namespace fs = std::filesystem;
+    constexpr double SCC[7] = { 10, 10, 10, 1e4, 1e4, 1e4, 1e4 };
+    constexpr double SCV[7] = { 100, 100, 100, 1e4, 1e4, 1e4, 1e3 };
+    constexpr double SCB[8] = { 1e3, 1e3, 1e3, 1e3, 10, 10, 10, 1e3 };
+    constexpr double SCF = 1e3;
+    constexpr const char* NAMES[23] = { "seq", "text", "hdr", "cam", "id", "flg", "meta", "x", "y", "z", "ax", "ay", "az", "sc",
+                                        "b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "f" };
+
+    struct CamKey { std::int64_t t; float c[7]; };  // t in ms; c = x y z qx qy qz qw (world)
+    std::vector<CamKey> g_cam;
+    std::mutex g_mx;
+    std::string g_status = "No recording loaded.";
+    std::vector<std::string> g_files;
+    int g_sel = 0;
+    std::atomic<bool> g_loading{ false };
+
+    // playback state
+    std::atomic<bool> g_play{ false };   // camera takeover on
+    std::atomic<bool> g_paused{ false };
+    std::atomic<double> g_pos{ 0 };      // seconds
+    float g_speed = 1.0f;
+    double g_lastTick = 0;
+
+    fs::path RecDir() {
+        auto logDir = SKSE::log::log_directory();
+        if (!logDir) return {};
+        return logDir->parent_path().parent_path() / "Skyrim Special Edition" / "SKSE" / "DirectorModeRecordings";
+    }
+    fs::path EdDir() {
+        auto d = RecDir().parent_path() / "DirectorEditor";
+        std::error_code ec; fs::create_directories(d, ec);
+        return d;
+    }
+    void Log(const std::string& s) {
+        SKSE::log::info("{}", s);
+        std::ofstream f(EdDir() / "DirectorEditor.log", std::ios::app);
+        f << s << "\n";
+    }
+
+    // ---- .dmz reader (port of the viewer's dmz.js). Keeps only the camera; everything else is decoded and skipped for now.
+    struct Stream { const std::uint8_t* p; const std::uint8_t* e; };
+    std::uint64_t Rd(Stream& s) {
+        std::uint64_t v = 0, m = 1;
+        for (;;) {
+            if (s.p >= s.e) return 0;
+            std::uint8_t b = *s.p++;
+            v += (std::uint64_t)(b & 127) * m; m *= 128;
+            if (!(b & 128)) break;
+        }
+        return v;
+    }
+    std::int64_t Rz(Stream& s) { std::uint64_t v = Rd(s); return (v & 1) ? -(std::int64_t)((v + 1) / 2) : (std::int64_t)(v / 2); }
+
+    bool Inflate(const std::uint8_t* in, std::uint32_t inLen, std::vector<std::uint8_t>& out, std::uint32_t rawLen) {
+        out.resize(rawLen);
+        z_stream z{}; if (inflateInit2(&z, -15) != Z_OK) return false;
+        z.next_in = const_cast<Bytef*>(in); z.avail_in = inLen; z.next_out = out.data(); z.avail_out = rawLen;
+        int r = inflate(&z, Z_FINISH); inflateEnd(&z);
+        return (r == Z_STREAM_END) && z.total_out == rawLen;
+    }
+
+    struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
+
+    bool ReadBlock(const std::uint8_t* d, std::size_t size, std::size_t& pos, std::vector<CamKey>& cams) {
+        if (pos + 8 > size) return false;
+        std::uint32_t pl, rl; std::memcpy(&pl, d + pos, 4); std::memcpy(&rl, d + pos + 4, 4);
+        if (pos + 8 + pl > size) return false;
+        std::vector<std::uint8_t> raw;
+        if (!Inflate(d + pos + 8, pl, raw, rl)) return false;
+        pos += 8 + pl;
+        Stream hd{ raw.data(), raw.data() + raw.size() };
+        std::uint64_t len[23]; for (int i = 0; i < 23; i++) len[i] = Rd(hd);
+        Stream sv[23]; const std::uint8_t* p = hd.p;
+        for (int i = 0; i < 23; i++) { sv[i] = { p, p + len[i] }; p += len[i]; }
+        enum { SEQ, TEXT, HDR, CAM, ID, FLG, META, X, Y, Z, AX, AY, AZ, SC, B0, F = 22 };
+        std::int64_t t = 0, cam[7] = {};
+        std::vector<std::pair<std::uint32_t, ActState>> acts;  // small (<=8 actors); linear lookup
+        auto get = [&](std::uint32_t id) -> ActState& {
+            for (auto& a : acts) if (a.first == id) return a.second;
+            acts.emplace_back(id, ActState{}); return acts.back().second;
+        };
+        // note: actor delta state restarts every block (blocks are independent in the writer)
+        while (sv[SEQ].p < sv[SEQ].e) {
+            std::uint8_t k = *sv[SEQ].p++;
+            if (k == 1) { auto l = Rd(sv[TEXT]); sv[TEXT].p += l; continue; }
+            t += Rz(sv[HDR]);
+            auto na = Rd(sv[HDR]);
+            for (int i = 0; i < 7; i++) cam[i] += Rz(sv[CAM]);
+            CamKey ck; ck.t = t; for (int i = 0; i < 7; i++) ck.c[i] = (float)(cam[i] / SCC[i]);
+            cams.push_back(ck);
+            for (std::uint64_t j = 0; j < na; j++) {
+                auto id = (std::uint32_t)Rd(sv[ID]);
+                ActState& s = get(id);
+                std::uint8_t fl = *sv[FLG].p++;
+                if (fl & 4) { auto l = Rd(sv[META]); sv[META].p += l; }
+                for (int i = 0; i < 7; i++) s.v[i] += Rz(sv[X + i]);
+                if (fl & 1) {
+                    auto nb = Rd(sv[B0]); s.b.resize(nb);
+                    for (std::uint64_t i = 0; i < nb; i++) for (int q = 0; q < 8; q++) s.b[i][q] += Rz(sv[B0 + q]);
+                }
+                if (fl & 2) for (int g = 0; g < 4; g++) {
+                    auto n = Rd(sv[F]); s.f[g].resize(n);
+                    for (std::uint64_t i = 0; i < n; i++) s.f[g][i] += Rz(sv[F]);
+                }
+            }
+        }
+        return true;
+    }
+
+    void LoadFile(fs::path path) {
+        g_loading = true;
+        std::vector<CamKey> cams;
+        std::string msg;
+        if (path.extension() == ".jsonl") {   // plain recording: stream it, keep only the camera
+            std::ifstream jf(path, std::ios::binary);
+            std::string line; std::size_t lines = 0;
+            while (std::getline(jf, line)) {
+                if (line.compare(0, 5, "{\"t\":") != 0) continue;
+                char* e = nullptr;
+                const long long t = std::strtoll(line.c_str() + 5, &e, 10);
+                if (!e || std::strncmp(e, ",\"cam\":[", 8) != 0) continue;
+                const char* q = e + 8; CamKey ck; ck.t = t; bool ok = true;
+                for (int i = 0; i < 7 && ok; i++) {
+                    char* n = nullptr; ck.c[i] = (float)std::strtod(q, &n);
+                    if (n == q) ok = false; else q = (*n == ',') ? n + 1 : n;
+                }
+                if (ok) { cams.push_back(ck); lines++; }
+            }
+            msg = std::format("{}: {} camera samples, {:.1f} s", path.filename().string(), cams.size(),
+                              cams.empty() ? 0.0 : (cams.back().t - cams.front().t) / 1000.0);
+            { std::lock_guard<std::mutex> lk(g_mx); g_cam = std::move(cams); g_status = msg; }
+            g_pos = 0; Log(msg); g_loading = false; return;
+        }
+        std::ifstream f(path, std::ios::binary);
+        std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (data.size() < 4 || std::memcmp(data.data(), "DMZ1", 4) != 0) {
+            msg = "Not a .dmz file: " + path.filename().string();
+        } else {
+            std::size_t pos = 4; int blocks = 0;
+            while (pos < data.size()) {
+                if (!ReadBlock(data.data(), data.size(), pos, cams)) { msg = "Stopped at a damaged block (kept what was read). "; break; }
+                blocks++;
+            }
+            msg += std::format("{}: {} blocks, {} camera samples, {:.1f} s", path.filename().string(), blocks, cams.size(),
+                               cams.empty() ? 0.0 : (cams.back().t - cams.front().t) / 1000.0);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            g_cam = std::move(cams); g_status = msg;
+        }
+        g_pos = 0;
+        Log(msg);
+        g_loading = false;
+    }
+
+    void Rescan() {
+        g_files.clear();
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator(RecDir(), ec))
+            if (e.path().extension() == ".dmz" || e.path().extension() == ".jsonl") g_files.push_back(e.path().filename().string());
+        std::sort(g_files.begin(), g_files.end());
+        if (g_sel >= (int)g_files.size()) g_sel = 0;
+    }
+
+    // ---- camera playback
+    RE::NiMatrix3 FromQuat(float x, float y, float z, float w) {
+        const float n = std::sqrt(x * x + y * y + z * z + w * w);
+        if (n > 0) { x /= n; y /= n; z /= n; w /= n; }
+        RE::NiMatrix3 m;
+        m.entry[0][0] = 1 - 2 * (y * y + z * z); m.entry[0][1] = 2 * (x * y - z * w);     m.entry[0][2] = 2 * (x * z + y * w);
+        m.entry[1][0] = 2 * (x * y + z * w);     m.entry[1][1] = 1 - 2 * (x * x + z * z); m.entry[1][2] = 2 * (y * z - x * w);
+        m.entry[2][0] = 2 * (x * z - y * w);     m.entry[2][1] = 2 * (y * z + x * w);     m.entry[2][2] = 1 - 2 * (x * x + y * y);
+        return m;
+    }
+
+    bool Sample(double sec, float out[7]) {
+        std::lock_guard<std::mutex> lk(g_mx);
+        if (g_cam.size() < 2) return false;
+        const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
+        auto it = std::upper_bound(g_cam.begin(), g_cam.end(), t, [](std::int64_t v, const CamKey& k) { return v < k.t; });
+        if (it == g_cam.begin()) { std::memcpy(out, g_cam.front().c, 28); return true; }
+        if (it == g_cam.end()) { std::memcpy(out, g_cam.back().c, 28); return false; }
+        const CamKey& b = *it; const CamKey& a = *(it - 1);
+        const float u = b.t > a.t ? float(t - a.t) / float(b.t - a.t) : 0.f;
+        for (int i = 0; i < 3; i++) out[i] = a.c[i] + (b.c[i] - a.c[i]) * u;
+        float dot = 0; for (int i = 3; i < 7; i++) dot += a.c[i] * b.c[i];
+        const float sg = dot < 0 ? -1.f : 1.f;
+        for (int i = 3; i < 7; i++) out[i] = a.c[i] + (b.c[i] * sg - a.c[i]) * u;
+        return true;
+    }
+
+    void Stop() {
+        g_play = false;
+        if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
+        Log("Camera released");
+    }
+    void Start() {
+        if (g_cam.size() < 2) return;
+        auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
+        pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
+        g_lastTick = 0; g_play = true;
+        Log("Camera takeover started");
+    }
+
+    std::atomic<bool> g_tickPending{ false };
+    // Runs on the game thread. A helper thread queues it about 60 times a second; it never queues itself.
+    void Tick() {
+        if (g_play.load()) {
+            auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (g_lastTick > 0 && !g_paused.load()) g_pos = g_pos.load() + (now - g_lastTick) * g_speed;
+            g_lastTick = now;
+            float c[7];
+            const bool more = Sample(g_pos.load(), c);
+            if (auto pc = RE::PlayerCamera::GetSingleton(); pc && pc->cameraRoot) {
+                auto* root = pc->cameraRoot.get();
+                root->local.translate = { c[0], c[1], c[2] };
+                root->local.rotate = FromQuat(c[3], c[4], c[5], c[6]);
+                RE::NiUpdateData ud{}; root->Update(ud);
+            }
+            if (!more) Stop();
+        }
+        g_tickPending = false;
+    }
+
+    // ---- menu
+    void __stdcall RenderPanel() {
+        using namespace ImGuiMCP;
+        Text("Director Editor 0.3 (separate from the Recorder)");
+        Text("Recordings folder: %s", RecDir().string().c_str());
+        if (Button("Rescan")) Rescan();
+        if (g_files.empty()) Text("No .dmz files found yet.");
+        for (int i = 0; i < (int)g_files.size(); i++) if (RadioButton(g_files[i].c_str(), g_sel == i)) g_sel = i;
+        if (!g_files.empty() && !g_loading && Button("Load selected")) {
+            auto p = RecDir() / g_files[g_sel];
+            std::thread([p] { LoadFile(p); }).detach();
+        }
+        if (g_loading) Text("Loading...");
+        { std::lock_guard<std::mutex> lk(g_mx); Text("%s", g_status.c_str()); }
+        Separator();
+        double len = 0; { std::lock_guard<std::mutex> lk(g_mx); if (g_cam.size() > 1) len = (g_cam.back().t - g_cam.front().t) / 1000.0; }
+        if (len > 0) {
+            if (!g_play) { if (Button("Play from camera")) Start(); }
+            else {
+                if (Button(g_paused ? "Resume" : "Pause")) g_paused = !g_paused.load();
+                SameLine(); if (Button("Stop / release camera")) Stop();
+            }
+            float p = (float)g_pos.load();
+            if (SliderFloat("Time (s)", &p, 0.f, (float)len)) g_pos = p;
+            SliderFloat("Speed", &g_speed, 0.1f, 4.0f);
+        }
+        Text("Camera playback is the first test: it shows whether the game accepts the recorded camera path.");
+    }
+}
+
+SKSEPluginLoad(const SKSE::LoadInterface* skse) {
+    SKSE::Init(skse);
+    Log("Director Editor 0.3 loaded");
+    SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
+        if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
+            Rescan();
+            if (SKSEMenuFramework::IsInstalled()) {
+                SKSEMenuFramework::SetSection("Director Editor");
+                SKSEMenuFramework::AddSectionItem("Playback", RenderPanel);
+            }
+            std::thread([] {   // helper: asks the game thread for one camera update at a time, only while playing
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    if (g_play.load() && !g_tickPending.exchange(true)) {
+                        if (auto t = SKSE::GetTaskInterface()) t->AddTask(Tick); else g_tickPending = false;
+                    }
+                }
+            }).detach();
+        }
+    });
+    return true;
+}

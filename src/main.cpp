@@ -10,7 +10,9 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <mutex>
+#include <cctype>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,7 +36,11 @@ namespace {
     std::vector<CamKey> g_cam;
     std::mutex g_mx;
     std::string g_status = "No recording loaded.";
-    std::vector<std::string> g_files;
+    struct Rec { std::string folder, name; };       // folder = path below DirectorModeRecordings ("" = top level)
+    std::vector<Rec> g_recs;
+    std::vector<std::string> g_folders;             // newest first
+    int g_folderSel = 0;
+    std::vector<int> g_shown;                       // indexes into g_recs for the selected folder
     int g_sel = 0;
     std::atomic<bool> g_loading{ false };
 
@@ -85,7 +91,7 @@ namespace {
 
     struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
 
-    bool ReadBlock(const std::uint8_t* d, std::size_t size, std::size_t& pos, std::vector<CamKey>& cams) {
+    bool ReadBlock(const std::uint8_t* d, std::size_t size, std::size_t& pos, int nStreams, std::vector<CamKey>& cams) {
         if (pos + 8 > size) return false;
         std::uint32_t pl, rl; std::memcpy(&pl, d + pos, 4); std::memcpy(&rl, d + pos + 4, 4);
         if (pos + 8 + pl > size) return false;
@@ -93,9 +99,9 @@ namespace {
         if (!Inflate(d + pos + 8, pl, raw, rl)) return false;
         pos += 8 + pl;
         Stream hd{ raw.data(), raw.data() + raw.size() };
-        std::uint64_t len[23]; for (int i = 0; i < 23; i++) len[i] = Rd(hd);
-        Stream sv[23]; const std::uint8_t* p = hd.p;
-        for (int i = 0; i < 23; i++) { sv[i] = { p, p + len[i] }; p += len[i]; }
+        std::uint64_t len[24] = {}; for (int i = 0; i < nStreams; i++) len[i] = Rd(hd);   // DMZ2 has one more column (extra keys such as pz/fp), not needed for the camera
+        Stream sv[24]; const std::uint8_t* p = hd.p;
+        for (int i = 0; i < nStreams; i++) { sv[i] = { p, p + len[i] }; p += len[i]; }
         enum { SEQ, TEXT, HDR, CAM, ID, FLG, META, X, Y, Z, AX, AY, AZ, SC, B0, F = 22 };
         std::int64_t t = 0, cam[7] = {};
         std::vector<std::pair<std::uint32_t, ActState>> acts;  // small (<=8 actors); linear lookup
@@ -142,8 +148,11 @@ namespace {
                 if (line.compare(0, 5, "{\"t\":") != 0) continue;
                 char* e = nullptr;
                 const long long t = std::strtoll(line.c_str() + 5, &e, 10);
-                if (!e || std::strncmp(e, ",\"cam\":[", 8) != 0) continue;
-                const char* q = e + 8; CamKey ck; ck.t = t; bool ok = true;
+                if (!e) continue;
+                // newer recordings have extra keys ("pz", "fp") between t and cam
+                const char* camAt = std::strstr(e, "\"cam\":[");
+                if (!camAt || camAt - e > 40) continue;
+                const char* q = camAt + 7; CamKey ck; ck.t = t; bool ok = true;
                 for (int i = 0; i < 7 && ok; i++) {
                     char* n = nullptr; ck.c[i] = (float)std::strtod(q, &n);
                     if (n == q) ok = false; else q = (*n == ',') ? n + 1 : n;
@@ -157,12 +166,12 @@ namespace {
         }
         std::ifstream f(path, std::ios::binary);
         std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        if (data.size() < 4 || std::memcmp(data.data(), "DMZ1", 4) != 0) {
+        if (data.size() < 4 || (std::memcmp(data.data(), "DMZ1", 4) != 0 && std::memcmp(data.data(), "DMZ2", 4) != 0)) {
             msg = "Not a .dmz file: " + path.filename().string();
         } else {
             std::size_t pos = 4; int blocks = 0;
             while (pos < data.size()) {
-                if (!ReadBlock(data.data(), data.size(), pos, cams)) { msg = "Stopped at a damaged block (kept what was read). "; break; }
+                if (!ReadBlock(data.data(), data.size(), pos, std::memcmp(data.data(), "DMZ2", 4) == 0 ? 24 : 23, cams)) { msg = "Stopped at a damaged block (kept what was read). "; break; }
                 blocks++;
             }
             msg += std::format("{}: {} blocks, {} camera samples, {:.1f} s", path.filename().string(), blocks, cams.size(),
@@ -177,13 +186,56 @@ namespace {
         g_loading = false;
     }
 
+    bool NaturalLess(const std::string& a, const std::string& b) {   // part2 before part10
+        std::size_t i = 0, j = 0;
+        while (i < a.size() && j < b.size()) {
+            if (std::isdigit((unsigned char)a[i]) && std::isdigit((unsigned char)b[j])) {
+                std::size_t i2 = i, j2 = j;
+                while (i2 < a.size() && std::isdigit((unsigned char)a[i2])) i2++;
+                while (j2 < b.size() && std::isdigit((unsigned char)b[j2])) j2++;
+                auto na = a.substr(i, i2 - i), nb = b.substr(j, j2 - j);
+                while (na.size() > 1 && na[0] == '0') na.erase(0, 1);
+                while (nb.size() > 1 && nb[0] == '0') nb.erase(0, 1);
+                if (na.size() != nb.size()) return na.size() < nb.size();
+                if (na != nb) return na < nb;
+                i = i2; j = j2;
+            } else {
+                if (std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[j])) return std::tolower((unsigned char)a[i]) < std::tolower((unsigned char)b[j]);
+                i++; j++;
+            }
+        }
+        return a.size() - i < b.size() - j;
+    }
+
+    void ShowFolder() {
+        g_shown.clear();
+        if (g_folderSel < 0 || g_folderSel >= (int)g_folders.size()) return;
+        for (int i = 0; i < (int)g_recs.size(); i++) if (g_recs[i].folder == g_folders[g_folderSel]) g_shown.push_back(i);
+        std::sort(g_shown.begin(), g_shown.end(), [](int a, int b) { return NaturalLess(g_recs[a].name, g_recs[b].name); });
+        g_sel = 0;
+    }
+
     void Rescan() {
-        g_files.clear();
+        g_recs.clear(); g_folders.clear();
+        std::map<std::string, fs::file_time_type> newest;
         std::error_code ec;
-        for (auto& e : fs::directory_iterator(RecDir(), ec))
-            if (e.path().extension() == ".dmz" || e.path().extension() == ".jsonl") g_files.push_back(e.path().filename().string());
-        std::sort(g_files.begin(), g_files.end());
-        if (g_sel >= (int)g_files.size()) g_sel = 0;
+        const auto root = RecDir();
+        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code ec2;
+            if (!it->is_regular_file(ec2)) continue;
+            auto ext = it->path().extension();
+            if (ext != ".dmz" && ext != ".jsonl") continue;
+            auto rel = fs::relative(it->path().parent_path(), root, ec2);
+            std::string folder = (rel.empty() || rel == ".") ? std::string{} : rel.generic_string();
+            g_recs.push_back({ folder, it->path().filename().string() });
+            auto tm = it->last_write_time(ec2);
+            auto f = newest.find(folder);
+            if (f == newest.end() || f->second < tm) newest[folder] = tm;
+        }
+        for (auto& kv : newest) g_folders.push_back(kv.first);
+        std::sort(g_folders.begin(), g_folders.end(), [&](const std::string& a, const std::string& b) { return newest[a] > newest[b]; });
+        if (g_folderSel >= (int)g_folders.size()) g_folderSel = 0;
+        ShowFolder();
     }
 
     // ---- camera playback
@@ -249,14 +301,27 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Editor 0.3 (separate from the Recorder)");
+        Text("Director Editor 0.4 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
-        if (g_files.empty()) Text("No .dmz files found yet.");
-        for (int i = 0; i < (int)g_files.size(); i++) if (RadioButton(g_files[i].c_str(), g_sel == i)) g_sel = i;
-        if (!g_files.empty() && !g_loading && Button("Load selected")) {
-            auto p = RecDir() / g_files[g_sel];
-            std::thread([p] { LoadFile(p); }).detach();
+        if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
+        else {
+            auto label = [](const std::string& f) { return f.empty() ? std::string("(top level)") : f; };
+            Text("Folder:");
+            SameLine();
+            if (BeginCombo("##folder", label(g_folders[g_folderSel]).c_str())) {
+                for (int i = 0; i < (int)g_folders.size(); i++)
+                    if (Selectable(label(g_folders[i]).c_str(), g_folderSel == i)) { g_folderSel = i; ShowFolder(); }
+                EndCombo();
+            }
+            Text("%d recording file(s) in this folder", (int)g_shown.size());
+            for (int k = 0; k < (int)g_shown.size(); k++)
+                if (RadioButton(g_recs[g_shown[k]].name.c_str(), g_sel == k)) g_sel = k;
+            if (!g_shown.empty() && !g_loading && Button("Load selected")) {
+                auto& r = g_recs[g_shown[g_sel]];
+                auto p = RecDir() / r.folder / r.name;
+                std::thread([p] { LoadFile(p); }).detach();
+            }
         }
         if (g_loading) Text("Loading...");
         { std::lock_guard<std::mutex> lk(g_mx); Text("%s", g_status.c_str()); }
@@ -278,7 +343,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Editor 0.3 loaded");
+    Log("Director Editor 0.4 loaded");
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             Rescan();

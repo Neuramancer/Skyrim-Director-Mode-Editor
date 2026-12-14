@@ -2,13 +2,19 @@
 
 In-game companion to the Director Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features
+## Existing features (as of 0.4)
 - Section "Director Editor" > "Playback" in the SKSE Menu Framework window.
-- Lists and loads `.dmz` recordings (the compact format written by the Director Viewer) and plain `.jsonl` recordings straight from the Recorder (read as a stream; only the camera is kept).
+- Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
+- Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
 - Camera playback: takes over the game camera and plays the recorded camera path, with pause, time slider and speed.
 - Log file: `SKSE\DirectorEditor\DirectorEditor.log`.
 
 ## Version history
+### 0.4
+- New: folder drop-down; the scan now includes all sub-folders of DirectorModeRecordings.
+- Fixed: Load did nothing on recordings from Recorder builds 17+ (0 camera samples): the camera is now found even with extra `pz`/`fp` keys in front of it.
+- New: reads the DMZ2 format written by Recorder build 19.
+
 ### 0.3
 - Fixed: game froze on start. The camera update used to queue itself on the game's task list every time it ran; a separate helper thread now queues one update at a time, and only while playback is on.
 

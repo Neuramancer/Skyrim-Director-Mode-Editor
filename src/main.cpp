@@ -276,6 +276,7 @@ namespace {
 
     // The game's free camera moves the view itself every frame (WASD), which fought with our writes.
     // While playback is on we replace that state's Update so ours is the only thing moving the camera.
+    void Tick();
     using UpdateFn = void (*)(RE::TESCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
     UpdateFn g_origUpdate = nullptr;
     bool g_hooked = false;

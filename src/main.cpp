@@ -91,6 +91,25 @@ namespace {
 
     struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
 
+    // A sample line: {"t":N,[extra keys,]"cam":[x,y,z,qx,qy,qz,qw],...}
+    bool ParseCamLine(const char* line, std::size_t n, std::vector<CamKey>& cams) {
+        if (n < 12 || std::strncmp(line, "{\"t\":", 5) != 0) return false;
+        std::string tmp(line, std::min<std::size_t>(n, 400));   // the camera is always near the start of the line
+        char* e = nullptr;
+        const long long t = std::strtoll(tmp.c_str() + 5, &e, 10);
+        if (!e) return false;
+        const char* camAt = std::strstr(e, "\"cam\":[");
+        if (!camAt || camAt - e > 40) return false;
+        const char* q = camAt + 7; CamKey ck; ck.t = t;
+        for (int i = 0; i < 7; i++) {
+            char* nx = nullptr; ck.c[i] = (float)std::strtod(q, &nx);
+            if (nx == q) return false;
+            q = (*nx == ',') ? nx + 1 : nx;
+        }
+        cams.push_back(ck);
+        return true;
+    }
+
     bool ReadBlock(const std::uint8_t* d, std::size_t size, std::size_t& pos, int nStreams, std::vector<CamKey>& cams) {
         if (pos + 8 > size) return false;
         std::uint32_t pl, rl; std::memcpy(&pl, d + pos, 4); std::memcpy(&rl, d + pos + 4, 4);
@@ -112,7 +131,7 @@ namespace {
         // note: actor delta state restarts every block (blocks are independent in the writer)
         while (sv[SEQ].p < sv[SEQ].e) {
             std::uint8_t k = *sv[SEQ].p++;
-            if (k == 1) { auto l = Rd(sv[TEXT]); sv[TEXT].p += l; continue; }
+            if (k == 1) { auto l = Rd(sv[TEXT]); ParseCamLine((const char*)sv[TEXT].p, (std::size_t)l, cams); sv[TEXT].p += l; continue; }
             t += Rz(sv[HDR]);
             auto na = Rd(sv[HDR]);
             for (int i = 0; i < 7; i++) cam[i] += Rz(sv[CAM]);
@@ -145,19 +164,7 @@ namespace {
             std::ifstream jf(path, std::ios::binary);
             std::string line; std::size_t lines = 0;
             while (std::getline(jf, line)) {
-                if (line.compare(0, 5, "{\"t\":") != 0) continue;
-                char* e = nullptr;
-                const long long t = std::strtoll(line.c_str() + 5, &e, 10);
-                if (!e) continue;
-                // newer recordings have extra keys ("pz", "fp") between t and cam
-                const char* camAt = std::strstr(e, "\"cam\":[");
-                if (!camAt || camAt - e > 40) continue;
-                const char* q = camAt + 7; CamKey ck; ck.t = t; bool ok = true;
-                for (int i = 0; i < 7 && ok; i++) {
-                    char* n = nullptr; ck.c[i] = (float)std::strtod(q, &n);
-                    if (n == q) ok = false; else q = (*n == ',') ? n + 1 : n;
-                }
-                if (ok) { cams.push_back(ck); lines++; }
+                if (ParseCamLine(line.c_str(), line.size(), cams)) lines++;
             }
             msg = std::format("{}: {} camera samples, {:.1f} s", path.filename().string(), cams.size(),
                               cams.empty() ? 0.0 : (cams.back().t - cams.front().t) / 1000.0);
@@ -274,11 +281,13 @@ namespace {
         if (g_cam.size() < 2) return;
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
-        g_lastTick = 0; g_play = true;
+        g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_play = true;
         Log("Camera takeover started");
     }
 
     std::atomic<bool> g_tickPending{ false };
+    std::atomic<long> g_ticks{ 0 };
+    double g_lastDiag = 0;
     // Runs on the game thread. A helper thread queues it about 60 times a second; it never queues itself.
     void Tick() {
         if (g_play.load()) {
@@ -293,6 +302,16 @@ namespace {
                 root->local.rotate = FromQuat(c[3], c[4], c[5], c[6]);
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
+            if (auto pc = RE::PlayerCamera::GetSingleton()) {   // also tell the free camera itself where it is, so it does not pull the view back
+                if (auto* fs = static_cast<RE::FreeCameraState*>(pc->cameraStates[RE::CameraState::kFree].get())) fs->translation = { c[0], c[1], c[2] };
+            }
+            ++g_ticks;
+            if (now - g_lastDiag > 2.0) {
+                g_lastDiag = now;
+                float rd[3] = { 0, 0, 0 };
+                if (auto pc = RE::PlayerCamera::GetSingleton(); pc && pc->cameraRoot) { auto& w = pc->cameraRoot->world.translate; rd[0] = w.x; rd[1] = w.y; rd[2] = w.z; }
+                Log(std::format("tick {} pos {:.1f}s want ({:.0f},{:.0f},{:.0f}) camera root now ({:.0f},{:.0f},{:.0f})", g_ticks.load(), g_pos.load(), c[0], c[1], c[2], rd[0], rd[1], rd[2]));
+            }
             if (!more) Stop();
         }
         g_tickPending = false;
@@ -301,7 +320,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Editor 0.4 (separate from the Recorder)");
+        Text("Director Editor 0.5 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -343,7 +362,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Editor 0.4 loaded");
+    Log("Director Editor 0.5 loaded");
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             Rescan();

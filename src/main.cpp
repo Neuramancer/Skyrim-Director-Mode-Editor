@@ -43,6 +43,8 @@ namespace {
     std::vector<int> g_shown;                       // indexes into g_recs for the selected folder
     int g_sel = 0;
     std::atomic<bool> g_loading{ false };
+    std::atomic<long> g_ticks{ 0 };
+    double g_lastDiag = 0;
 
     // playback state
     std::atomic<bool> g_play{ false };   // camera takeover on
@@ -286,8 +288,6 @@ namespace {
     }
 
     std::atomic<bool> g_tickPending{ false };
-    std::atomic<long> g_ticks{ 0 };
-    double g_lastDiag = 0;
     // Runs on the game thread. A helper thread queues it about 60 times a second; it never queues itself.
     void Tick() {
         if (g_play.load()) {
@@ -301,9 +301,6 @@ namespace {
                 root->local.translate = { c[0], c[1], c[2] };
                 root->local.rotate = FromQuat(c[3], c[4], c[5], c[6]);
                 RE::NiUpdateData ud{}; root->Update(ud);
-            }
-            if (auto pc = RE::PlayerCamera::GetSingleton()) {   // also tell the free camera itself where it is, so it does not pull the view back
-                if (auto* fs = static_cast<RE::FreeCameraState*>(pc->cameraStates[RE::CameraState::kFree].get())) fs->translation = { c[0], c[1], c[2] };
             }
             ++g_ticks;
             if (now - g_lastDiag > 2.0) {
@@ -374,7 +371,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
                 for (;;) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(16));
                     if (g_play.load() && !g_tickPending.exchange(true)) {
-                        if (auto t = SKSE::GetTaskInterface()) t->AddTask(Tick); else g_tickPending = false;
+                        if (auto t = SKSE::GetTaskInterface()) t->AddUITask(Tick); else g_tickPending = false;   // UI tasks run late in the frame, after the engine has updated the camera
                     }
                 }
             }).detach();

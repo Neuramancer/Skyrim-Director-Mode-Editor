@@ -12,7 +12,7 @@ In-game companion to the Director Recorder for Skyrim SE/AE (1.6.1170). It is a 
 ## Version history
 ### 0.5
 - Fixed: `.dmz` files whose samples were stored as text lines (made by the Viewer from newer recordings) showed 0 camera samples; the camera is now read from those lines too.
-- Changed: camera playback also writes the free camera's own position, and logs a line every 2 s while playing (tick count, wanted and actual camera position) to diagnose the camera freezing after the first jump.
+- Changed: the camera is now written late in each frame (after the game's own free-camera update), because the free camera was pulling the view back. It also logs a line every 2 s while playing (tick count, wanted and actual camera position) to diagnose the camera freezing after the first jump.
 
 ### 0.4
 - New: folder drop-down; the scan now includes all sub-folders of DirectorModeRecordings.

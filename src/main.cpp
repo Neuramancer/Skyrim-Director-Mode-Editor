@@ -274,6 +274,24 @@ namespace {
         return true;
     }
 
+    // The game's free camera moves the view itself every frame (WASD), which fought with our writes.
+    // While playback is on we replace that state's Update so ours is the only thing moving the camera.
+    using UpdateFn = void (*)(RE::TESCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
+    UpdateFn g_origUpdate = nullptr;
+    bool g_hooked = false;
+    void HookedUpdate(RE::TESCameraState* self, RE::BSTSmartPointer<RE::TESCameraState>& next) {
+        if (g_play.load()) { Tick(); return; }
+        if (g_origUpdate) g_origUpdate(self, next);
+    }
+    void InstallHook(RE::TESCameraState* st) {
+        if (g_hooked || !st) return;
+        auto vtbl = *reinterpret_cast<std::uintptr_t**>(st);
+        g_origUpdate = reinterpret_cast<UpdateFn>(vtbl[3]);   // slot 3 = Update (0 dtor, 1 Begin, 2 End, 3 Update)
+        REL::safe_write(reinterpret_cast<std::uintptr_t>(&vtbl[3]), reinterpret_cast<std::uintptr_t>(&HookedUpdate));
+        g_hooked = true;
+        Log("Free camera hook installed");
+    }
+
     void Stop() {
         g_play = false;
         if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
@@ -282,13 +300,13 @@ namespace {
     void Start() {
         if (g_cam.size() < 2) return;
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
+        InstallHook(pc->cameraStates[RE::CameraState::kFree].get());
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
         g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_play = true;
         Log("Camera takeover started");
     }
 
-    std::atomic<bool> g_tickPending{ false };
-    // Runs on the game thread. A helper thread queues it about 60 times a second; it never queues itself.
+    // Runs on the game thread, inside the engine's own camera update (see the hook below), once per frame.
     void Tick() {
         if (g_play.load()) {
             auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -309,15 +327,14 @@ namespace {
                 if (auto pc = RE::PlayerCamera::GetSingleton(); pc && pc->cameraRoot) { auto& w = pc->cameraRoot->world.translate; rd[0] = w.x; rd[1] = w.y; rd[2] = w.z; }
                 Log(std::format("tick {} pos {:.1f}s want ({:.0f},{:.0f},{:.0f}) camera root now ({:.0f},{:.0f},{:.0f})", g_ticks.load(), g_pos.load(), c[0], c[1], c[2], rd[0], rd[1], rd[2]));
             }
-            if (!more) Stop();
+            if (!more) { g_play = false; SKSE::GetTaskInterface()->AddTask([] { Stop(); }); }
         }
-        g_tickPending = false;
     }
 
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Editor 0.5 (separate from the Recorder)");
+        Text("Director Editor 0.6 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -359,7 +376,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Editor 0.5 loaded");
+    Log("Director Editor 0.6 loaded");
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             Rescan();
@@ -367,14 +384,6 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
                 SKSEMenuFramework::SetSection("Director Editor");
                 SKSEMenuFramework::AddSectionItem("Playback", RenderPanel);
             }
-            std::thread([] {   // helper: asks the game thread for one camera update at a time, only while playing
-                for (;;) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                    if (g_play.load() && !g_tickPending.exchange(true)) {
-                        if (auto t = SKSE::GetTaskInterface()) t->AddUITask(Tick); else g_tickPending = false;   // UI tasks run late in the frame, after the engine has updated the camera
-                    }
-                }
-            }).detach();
         }
     });
     return true;

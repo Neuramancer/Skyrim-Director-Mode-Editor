@@ -93,8 +93,34 @@ namespace {
 
     struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
 
+    // Where the recording happened (from the Recorder's first "place" line).
+    struct Place { bool valid = false, interior = false; std::string cellEd, wsEd, cellName, wsName; double x = 0, y = 0, z = 0; };
+    Place g_place;
+    std::string JsonStr(const std::string& l, const char* key) {
+        auto k = std::string("\"") + key + "\":\"";
+        auto p = l.find(k);
+        if (p == std::string::npos) return {};
+        p += k.size(); std::string out;
+        while (p < l.size() && l[p] != '"') { if (l[p] == '\\' && p + 1 < l.size()) p++; out += l[p++]; }
+        return out;
+    }
+    double JsonNum(const std::string& l, const char* key) {
+        auto k = std::string("\"") + key + "\":";
+        auto p = l.find(k);
+        return p == std::string::npos ? 0.0 : std::strtod(l.c_str() + p + k.size(), nullptr);
+    }
+    void NotePlace(const char* line, std::size_t n, Place& out) {
+        if (out.valid || n < 20 || std::strncmp(line, "{\"ev\":\"place\"", 14) != 0) return;
+        std::string l(line, n);
+        out.cellEd = JsonStr(l, "ce"); out.wsEd = JsonStr(l, "we"); out.cellName = JsonStr(l, "cn"); out.wsName = JsonStr(l, "wn");
+        out.interior = JsonNum(l, "int") != 0; out.x = JsonNum(l, "x"); out.y = JsonNum(l, "y"); out.z = JsonNum(l, "z");
+        out.valid = true;
+    }
+    Place* g_loadPlace = nullptr;   // filled while a file is read
+
     // A sample line: {"t":N,[extra keys,]"cam":[x,y,z,qx,qy,qz,qw],...}
     bool ParseCamLine(const char* line, std::size_t n, std::vector<CamKey>& cams) {
+        if (g_loadPlace) NotePlace(line, n, *g_loadPlace);
         if (n < 12 || std::strncmp(line, "{\"t\":", 5) != 0) return false;
         std::string tmp(line, std::min<std::size_t>(n, 400));   // the camera is always near the start of the line
         char* e = nullptr;
@@ -160,6 +186,7 @@ namespace {
 
     void LoadFile(fs::path path) {
         g_loading = true;
+        Place pl; g_loadPlace = &pl;
         std::vector<CamKey> cams;
         std::string msg;
         if (path.extension() == ".jsonl") {   // plain recording: stream it, keep only the camera
@@ -170,7 +197,8 @@ namespace {
             }
             msg = std::format("{}: {} camera samples, {:.1f} s", path.filename().string(), cams.size(),
                               cams.empty() ? 0.0 : (cams.back().t - cams.front().t) / 1000.0);
-            { std::lock_guard<std::mutex> lk(g_mx); g_cam = std::move(cams); g_status = msg; }
+            g_loadPlace = nullptr;
+            { std::lock_guard<std::mutex> lk(g_mx); g_cam = std::move(cams); g_status = msg; g_place = pl; }
             g_pos = 0; Log(msg); g_loading = false; return;
         }
         std::ifstream f(path, std::ios::binary);
@@ -186,9 +214,10 @@ namespace {
             msg += std::format("{}: {} blocks, {} camera samples, {:.1f} s", path.filename().string(), blocks, cams.size(),
                                cams.empty() ? 0.0 : (cams.back().t - cams.front().t) / 1000.0);
         }
+        g_loadPlace = nullptr;
         {
             std::lock_guard<std::mutex> lk(g_mx);
-            g_cam = std::move(cams); g_status = msg;
+            g_cam = std::move(cams); g_status = msg; g_place = pl;
         }
         g_pos = 0;
         Log(msg);
@@ -293,6 +322,31 @@ namespace {
         Log("Free camera hook installed");
     }
 
+    void RunConsole(const std::string& cmd) {
+        SKSE::GetTaskInterface()->AddTask([cmd] {
+            auto factory = RE::IFormFactory::GetConcreteFormFactoryByType<RE::Script>();
+            auto script = factory ? factory->Create() : nullptr;
+            if (!script) { Log("Could not create a console script"); return; }
+            script->SetCommand(cmd);
+            script->CompileAndRun(RE::PlayerCharacter::GetSingleton());
+            delete script;
+            Log("Ran console command: " + cmd);
+        });
+    }
+    // Takes the player to the place of the recording (so the surroundings are loaded for playback).
+    std::string GoToPlace() {
+        Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place; }
+        if (!p.valid) return "This recording has no place information (made before Recorder build 20).";
+        if (p.interior) {
+            if (p.cellEd.empty()) return "The recorded interior has no editor id, cannot travel there.";
+            RunConsole("coc " + p.cellEd);
+            return "Travelling to " + p.cellEd;
+        }
+        if (p.wsEd.empty()) return "The recorded worldspace has no editor id, cannot travel there.";
+        RunConsole(std::format("cow {} {} {}", p.wsEd, (int)std::floor(p.x / 4096.0), (int)std::floor(p.y / 4096.0)));
+        return "Travelling to " + p.wsEd + " near the recorded spot";
+    }
+
     void Stop() {
         g_play = false;
         if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
@@ -335,7 +389,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Editor 0.6 (separate from the Recorder)");
+        Text("Director Editor 0.7 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -361,6 +415,13 @@ namespace {
         { std::lock_guard<std::mutex> lk(g_mx); Text("%s", g_status.c_str()); }
         Separator();
         double len = 0; { std::lock_guard<std::mutex> lk(g_mx); if (g_cam.size() > 1) len = (g_cam.back().t - g_cam.front().t) / 1000.0; }
+        {
+            Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place; }
+            if (p.valid) {
+                Text("Recorded in: %s%s%s", p.interior ? p.cellName.c_str() : p.wsName.c_str(), p.interior ? "" : " / ", p.interior ? "" : p.cellName.c_str());
+                if (!g_loading && Button("Go to recorded location")) g_status = GoToPlace();
+            } else if (len > 0) Text("No place information (recorded before Recorder build 20).");
+        }
         if (len > 0) {
             if (!g_play) { if (Button("Play from camera")) Start(); }
             else {
@@ -377,7 +438,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Editor 0.6 loaded");
+    Log("Director Editor 0.7 loaded");
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             Rescan();

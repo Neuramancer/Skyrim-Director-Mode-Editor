@@ -6,10 +6,15 @@ In-game companion to the Director Recorder for Skyrim SE/AE (1.6.1170). It is a 
 - Section "Director Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
+- Auto-travel to the recorded place on play and back at the end (Recorder build 20+ recordings).
 - Camera playback: takes over the game camera and plays the recorded camera path, with pause, time slider and speed.
 - Log file: `SKSE\DirectorEditor\DirectorEditor.log`.
 
 ## Version history
+### 0.8
+- New: auto-travel. Pressing "Play from camera" first takes you to the recorded place (interior `coc`, exterior `cow`, then moves you to the recorded spot), waits for the loading screen, then starts the camera. When playback ends or you press Stop, it takes you back to the place and position you started from. Checkbox to turn it off; "Cancel travel" button while it works.
+- Removed: the manual "Go to recorded location" button (replaced by the above). Recordings without place data (made before Recorder build 20) simply play from where you stand, with a note.
+- Needs Recorder build 20 or newer for the recording to carry its place.
 ### 0.7
 - New: "Go to recorded location" button. Reads the `place` line written by Recorder build 20 and takes you to the recording's interior (`coc`) or exterior worldspace (`cow`) so the surroundings are loaded before playback. Recordings made before build 20 show a note instead.
 

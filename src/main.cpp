@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <format>
 #include <fstream>
 #include <map>
@@ -333,32 +335,114 @@ namespace {
             Log("Ran console command: " + cmd);
         });
     }
-    // Takes the player to the place of the recording (so the surroundings are loaded for playback).
-    std::string GoToPlace() {
-        Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place; }
-        if (!p.valid) return "This recording has no place information (made before Recorder build 20).";
-        if (p.interior) {
-            if (p.cellEd.empty()) return "The recorded interior has no editor id, cannot travel there.";
-            RunConsole("coc " + p.cellEd);
-            return "Travelling to " + p.cellEd;
+    // ---- auto travel: go to the recorded place before playback, come back to where you were afterwards
+    struct Origin { bool valid = false, interior = false; std::string cellEd, wsEd; double x = 0, y = 0, z = 0; };
+    Origin g_origin;
+    std::atomic<bool> g_busy{ false }, g_cancel{ false }, g_traveled{ false };
+    std::atomic<bool> g_auto{ true };
+    std::string g_note;   // short status line for the UI (game thread + worker, guarded by g_mx)
+    void Note(const std::string& s) { std::lock_guard<std::mutex> lk(g_mx); g_note = s; Log(s); }
+
+    // Run a function on the game thread and wait for its result (called from the worker thread only).
+    template <class F> auto OnGame(F f, double timeoutSec = 60.0) -> decltype(f()) {
+        auto pr = std::make_shared<std::promise<decltype(f())>>();
+        auto fu = pr->get_future();
+        SKSE::GetTaskInterface()->AddTask([pr, f]() mutable { pr->set_value(f()); });
+        if (fu.wait_for(std::chrono::duration<double>(timeoutSec)) != std::future_status::ready) return decltype(f()){};
+        return fu.get();
+    }
+    Origin CaptureHere() {
+        Origin o;
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return o;
+        auto cell = pc->GetParentCell(); if (!cell) return o;
+        o.interior = cell->IsInteriorCell();
+        if (auto e = cell->GetFormEditorID()) o.cellEd = e;
+        if (auto ws = pc->GetWorldspace()) if (auto e = ws->GetFormEditorID()) o.wsEd = e;
+        auto p = pc->GetPosition(); o.x = p.x; o.y = p.y; o.z = p.z;
+        o.valid = o.interior ? !o.cellEd.empty() : !o.wsEd.empty();
+        return o;
+    }
+    bool IsLoading() {
+        auto ui = RE::UI::GetSingleton();
+        return ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
+    }
+    // True once the player stands in the wanted cell/worldspace and no loading screen is up.
+    bool ArrivedAt(bool interior, const std::string& cellEd, const std::string& wsEd) {
+        if (IsLoading()) return false;
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc || !pc->Is3DLoaded()) return false;
+        auto here = CaptureHere();
+        if (!here.valid) return false;
+        if (interior) return here.interior && here.cellEd == cellEd;
+        return !here.interior && here.wsEd == wsEd;
+    }
+    void ConsoleNow(const std::string& cmd) { OnGame([cmd] { RunConsole(cmd); return true; }); }
+    // Travels (coc / cow), waits for the load, then puts the player at x,y,z. Worker thread only.
+    bool TravelTo(bool interior, const std::string& cellEd, const std::string& wsEd, double x, double y, double z) {
+        if (interior) ConsoleNow("coc " + cellEd);
+        else ConsoleNow(std::format("cow {} {} {}", wsEd, (int)std::floor(x / 4096.0), (int)std::floor(y / 4096.0)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // let the load screen start
+        for (int i = 0; i < 240 && !g_cancel.load(); i++) {              // up to 60 s
+            if (OnGame([=] { return ArrivedAt(interior, cellEd, wsEd); })) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2000));   // let the world settle
+                ConsoleNow(std::format("player.setpos x {:.1f}", x));
+                ConsoleNow(std::format("player.setpos y {:.1f}", y));
+                ConsoleNow(std::format("player.setpos z {:.1f}", z + 5.0));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
         }
-        if (p.wsEd.empty()) return "The recorded worldspace has no editor id, cannot travel there.";
-        RunConsole(std::format("cow {} {} {}", p.wsEd, (int)std::floor(p.x / 4096.0), (int)std::floor(p.y / 4096.0)));
-        return "Travelling to " + p.wsEd + " near the recorded spot";
+        return false;
     }
 
-    void Stop() {
-        g_play = false;
-        if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
-        Log("Camera released");
-    }
-    void Start() {
+    void BeginCamera() {
         if (g_cam.size() < 2) return;
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
         InstallHook(pc->cameraStates[RE::CameraState::kFree].get());
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
         g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_play = true;
         Log("Camera takeover started");
+    }
+    void ReturnHome() {
+        if (!g_traveled.load()) return;
+        Origin o = g_origin;
+        if (!o.valid) { Note("Playback finished. Could not return: the starting place had no editor id."); g_traveled = false; return; }
+        g_busy = true; g_cancel = false;
+        std::thread([o] {
+            Note("Returning to where you started...");
+            bool ok = TravelTo(o.interior, o.cellEd, o.wsEd, o.x, o.y, o.z);
+            Note(ok ? "Back at the starting place." : "Could not confirm the return; check where you are.");
+            g_traveled = false; g_busy = false;
+        }).detach();
+    }
+    void Stop() {
+        g_play = false;
+        if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
+        Log("Camera released");
+        if (g_auto.load()) ReturnHome();
+    }
+    void Start() {
+        if (g_cam.size() < 2 || g_busy.load()) return;
+        Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place; }
+        const bool canTravel = g_auto.load() && p.valid && (p.interior ? !p.cellEd.empty() : !p.wsEd.empty());
+        if (!canTravel) {
+            Note(g_auto.load() ? "No usable place information in this recording: playing from where you stand." : "Auto-travel is off: playing from where you stand.");
+            BeginCamera(); return;
+        }
+        g_origin = CaptureHere();
+        const bool already = g_origin.valid && (p.interior ? (g_origin.interior && g_origin.cellEd == p.cellEd) : (!g_origin.interior && g_origin.wsEd == p.wsEd));
+        if (already) { Note("Already in the recorded place."); g_traveled = false; BeginCamera(); return; }
+        g_busy = true; g_cancel = false;
+        std::thread([p] {
+            Note("Travelling to the recorded place...");
+            bool ok = TravelTo(p.interior, p.cellEd, p.wsEd, p.x, p.y, p.z);
+            if (g_cancel.load()) { g_busy = false; return; }
+            g_traveled = true;
+            if (!ok) { Note("Arrival not confirmed; starting playback anyway."); }
+            else Note("Arrived. Starting playback.");
+            OnGame([] { BeginCamera(); return true; });
+            g_busy = false;
+        }).detach();
     }
 
     // Runs on the game thread, inside the engine's own camera update (see the hook below), once per frame.
@@ -389,7 +473,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Editor 0.7 (separate from the Recorder)");
+        Text("Director Editor 0.8 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -417,13 +501,17 @@ namespace {
         double len = 0; { std::lock_guard<std::mutex> lk(g_mx); if (g_cam.size() > 1) len = (g_cam.back().t - g_cam.front().t) / 1000.0; }
         {
             Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place; }
-            if (p.valid) {
-                Text("Recorded in: %s%s%s", p.interior ? p.cellName.c_str() : p.wsName.c_str(), p.interior ? "" : " / ", p.interior ? "" : p.cellName.c_str());
-                if (!g_loading && Button("Go to recorded location")) g_status = GoToPlace();
-            } else if (len > 0) Text("No place information (recorded before Recorder build 20).");
+            if (p.valid) Text("Recorded in: %s%s%s", p.interior ? p.cellName.c_str() : p.wsName.c_str(), p.interior ? "" : " / ", p.interior ? "" : p.cellName.c_str());
+            else if (len > 0) Text("No place information (recorded before Recorder build 20).");
+            bool a = g_auto.load();
+            if (Checkbox("Auto-travel: go to the recorded place on Play, return when done", &a)) g_auto = a;
+            std::string n; { std::lock_guard<std::mutex> lk(g_mx); n = g_note; }
+            if (!n.empty()) Text("%s", n.c_str());
+            if (g_busy.load() && Button("Cancel travel")) g_cancel = true;
         }
         if (len > 0) {
-            if (!g_play) { if (Button("Play from camera")) Start(); }
+            if (g_busy.load()) Text("Working...");
+            else if (!g_play) { if (Button("Play from camera")) Start(); }
             else {
                 if (Button(g_paused ? "Resume" : "Pause")) g_paused = !g_paused.load();
                 SameLine(); if (Button("Stop / release camera")) Stop();
@@ -438,7 +526,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Editor 0.7 loaded");
+    Log("Director Editor 0.8 loaded");
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             Rescan();

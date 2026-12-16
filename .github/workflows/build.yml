@@ -1,4 +1,4 @@
-name: Build Director Editor
+name: Build Director Mode Editor
 on:
   workflow_dispatch:
   push:
@@ -17,12 +17,12 @@ jobs:
         run: cmake --build build --config Release
       - name: Show generated file
         if: always()
-        run: Get-Content build/__DirectorEditorPlugin.cpp
+        run: Get-Content build/__DirectorMode_EditorPlugin.cpp
       - name: Collect
         run: |
           New-Item -ItemType Directory -Force out/SKSE/Plugins
-          copy build/Release/DirectorEditor.dll out/SKSE/Plugins/
+          copy build/Release/DirectorMode_Editor.dll out/SKSE/Plugins/
       - uses: actions/upload-artifact@v4
         with:
-          name: DirectorEditor
+          name: DirectorMode_Editor
           path: out

@@ -1,4 +1,4 @@
-// Director Editor 0.3 - separate from the Director Recorder. Reads .dmz recordings, plays the recorded camera back in game.
+// Director Mode: Editor - separate from Director Mode: Recorder. Reads .dmz recordings, plays the recorded camera back in game.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -61,13 +61,13 @@ namespace {
         return logDir->parent_path().parent_path() / "Skyrim Special Edition" / "SKSE" / "DirectorModeRecordings";
     }
     fs::path EdDir() {
-        auto d = RecDir().parent_path() / "DirectorEditor";
+        auto d = RecDir().parent_path() / "DirectorMode_Editor";
         std::error_code ec; fs::create_directories(d, ec);
         return d;
     }
     void Log(const std::string& s) {
         SKSE::log::info("{}", s);
-        std::ofstream f(EdDir() / "DirectorEditor.log", std::ios::app);
+        std::ofstream f(EdDir() / "DirectorMode_Editor.log", std::ios::app);
         f << s << "\n";
     }
 
@@ -473,7 +473,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Editor 0.8 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.9 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -502,7 +502,11 @@ namespace {
         {
             Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place; }
             if (p.valid) Text("Recorded in: %s%s%s", p.interior ? p.cellName.c_str() : p.wsName.c_str(), p.interior ? "" : " / ", p.interior ? "" : p.cellName.c_str());
-            else if (len > 0) Text("No place information (recorded before Recorder build 20).");
+            else if (len > 0) {
+                Text("WARNING: this recording has no place information, so Play cannot travel anywhere.");
+                Text("The camera will fly to the recorded world position wherever you are (nothing may be loaded there).");
+                Text("Record again with Director Mode: Recorder build 20 or newer.");
+            }
             bool a = g_auto.load();
             if (Checkbox("Auto-travel: go to the recorded place on Play, return when done", &a)) g_auto = a;
             std::string n; { std::lock_guard<std::mutex> lk(g_mx); n = g_note; }
@@ -526,12 +530,17 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Editor 0.8 loaded");
+    Log("Director Mode: Editor 0.9 loaded");
+    {
+        std::error_code oec;
+        if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
+            Log("WARNING: the old DirectorEditor.dll is still installed next to DirectorMode_Editor.dll: delete DirectorEditor.dll");
+    }
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             Rescan();
             if (SKSEMenuFramework::IsInstalled()) {
-                SKSEMenuFramework::SetSection("Director Editor");
+                SKSEMenuFramework::SetSection("Director Mode: Editor");
                 SKSEMenuFramework::AddSectionItem("Playback", RenderPanel);
             }
         }

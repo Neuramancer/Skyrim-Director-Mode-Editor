@@ -1,16 +1,19 @@
-# Director Editor
+# Director Mode: Editor
 
-In-game companion to the Director Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
+In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.7)
-- Section "Director Editor" > "Playback" in the SKSE Menu Framework window.
+## Existing features (as of 0.9)
+- Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
 - Auto-travel to the recorded place on play and back at the end (Recorder build 20+ recordings).
 - Camera playback: takes over the game camera and plays the recorded camera path, with pause, time slider and speed.
-- Log file: `SKSE\DirectorEditor\DirectorEditor.log`.
+- Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+### 0.9
+- Renamed: the project is now "Director Mode" (Recorder, Editor, Viewer). This mod is "Director Mode: Editor"; the file is `DirectorMode_Editor.dll` (was `DirectorEditor.dll`), the log is `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`, the menu section is "Director Mode: Editor". Delete the old `DirectorEditor.dll`; the log warns if it is still there.
+- New: a clear on-screen warning when a recording has no place information (made before Recorder build 20), explaining that the camera will fly to the recorded world position wherever you stand.
 ### 0.8
 - New: auto-travel. Pressing "Play from camera" first takes you to the recorded place (interior `coc`, exterior `cow`, then moves you to the recorded spot), waits for the loading screen, then starts the camera. When playback ends or you press Stop, it takes you back to the place and position you started from. Checkbox to turn it off; "Cancel travel" button while it works.
 - Removed: the manual "Go to recorded location" button (replaced by the above). Recordings without place data (made before Recorder build 20) simply play from where you stand, with a note.

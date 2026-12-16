@@ -2,15 +2,20 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.9)
+## Existing features (as of 0.10)
 - Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
-- Auto-travel to the recorded place on play and back at the end (Recorder build 20+ recordings).
+- Auto-travel to the recorded place on play, through each zone change in the recording, and back at the end (Recorder build 20+ recordings).
 - Camera playback: takes over the game camera and plays the recorded camera path, with pause, time slider and speed.
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+### 0.10
+- Fixed: recordings made with Recorder build 20+ still showed "no place information". The check that finds the `place` line compared one character too many and never matched. The Editor now finds it.
+- New: zone changes during playback. The Editor reads every `place` line, keeps the ones where the recording moves to another interior or worldspace (not plain walking between outdoor cells), and when playback reaches one it pauses the recording, travels you there (`coc`/`cow` then moves you to the recorded spot), and resumes. This fixes the camera flying through the low-detail distant city/tavern when the recording went through a gate or door.
+- Changed: Play from a slider position starts in the zone that was active at that time.
+- Stop during a zone change waits for it, then returns you to where you started.
 ### 0.9
 - Renamed: the project is now "Director Mode" (Recorder, Editor, Viewer). This mod is "Director Mode: Editor"; the file is `DirectorMode_Editor.dll` (was `DirectorEditor.dll`), the log is `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`, the menu section is "Director Mode: Editor". Delete the old `DirectorEditor.dll`; the log warns if it is still there.
 - New: a clear on-screen warning when a recording has no place information (made before Recorder build 20), explaining that the camera will fly to the recorded world position wherever you stand.

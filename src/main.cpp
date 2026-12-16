@@ -98,6 +98,9 @@ namespace {
     // Where the recording happened (from the Recorder's first "place" line).
     struct Place { bool valid = false, interior = false; std::string cellEd, wsEd, cellName, wsName; double x = 0, y = 0, z = 0; };
     Place g_place;
+    struct PlaceEv { double t = 0, rel = 0; Place p; std::string key; };
+    std::vector<PlaceEv> g_places;      // zone changes in the recording (guarded by g_mx), one per real change
+    std::vector<PlaceEv> g_loadEv;      // filled while a file is read
     std::string JsonStr(const std::string& l, const char* key) {
         auto k = std::string("\"") + key + "\":\"";
         auto p = l.find(k);
@@ -112,11 +115,29 @@ namespace {
         return p == std::string::npos ? 0.0 : std::strtod(l.c_str() + p + k.size(), nullptr);
     }
     void NotePlace(const char* line, std::size_t n, Place& out) {
-        if (out.valid || n < 20 || std::strncmp(line, "{\"ev\":\"place\"", 14) != 0) return;
+        static const char kTag[] = "{\"ev\":\"place\"";
+        if (n < 20 || std::strncmp(line, kTag, sizeof(kTag) - 1) != 0) return;
         std::string l(line, n);
-        out.cellEd = JsonStr(l, "ce"); out.wsEd = JsonStr(l, "we"); out.cellName = JsonStr(l, "cn"); out.wsName = JsonStr(l, "wn");
-        out.interior = JsonNum(l, "int") != 0; out.x = JsonNum(l, "x"); out.y = JsonNum(l, "y"); out.z = JsonNum(l, "z");
-        out.valid = true;
+        PlaceEv ev; Place& p = ev.p;
+        p.cellEd = JsonStr(l, "ce"); p.wsEd = JsonStr(l, "we"); p.cellName = JsonStr(l, "cn"); p.wsName = JsonStr(l, "wn");
+        p.interior = JsonNum(l, "int") != 0; p.x = JsonNum(l, "x"); p.y = JsonNum(l, "y"); p.z = JsonNum(l, "z");
+        p.valid = true; ev.t = JsonNum(l, "t");
+        ev.key = p.interior ? "I:" + p.cellEd : "W:" + p.wsEd;
+        g_loadEv.push_back(ev);
+        if (!out.valid) out = p;
+    }
+    // Sort the zone changes, drop repeats (walking between exterior cells), and give each a time in playback seconds.
+    void FinishPlaces(const std::vector<CamKey>& cams) {
+        std::sort(g_loadEv.begin(), g_loadEv.end(), [](const PlaceEv& a, const PlaceEv& b) { return a.t < b.t; });
+        std::vector<PlaceEv> out;
+        const double t0 = cams.empty() ? 0.0 : (double)cams.front().t;
+        for (auto& e : g_loadEv) {
+            if (!out.empty() && out.back().key == e.key) continue;
+            if (e.key.size() <= 2) continue;   // no editor id: cannot travel there
+            e.rel = std::max(0.0, (e.t - t0) / 1000.0);
+            out.push_back(e);
+        }
+        std::lock_guard<std::mutex> lk(g_mx); g_places = std::move(out);
     }
     Place* g_loadPlace = nullptr;   // filled while a file is read
 
@@ -188,7 +209,7 @@ namespace {
 
     void LoadFile(fs::path path) {
         g_loading = true;
-        Place pl; g_loadPlace = &pl;
+        Place pl; g_loadPlace = &pl; g_loadEv.clear();
         std::vector<CamKey> cams;
         std::string msg;
         if (path.extension() == ".jsonl") {   // plain recording: stream it, keep only the camera
@@ -199,7 +220,7 @@ namespace {
             }
             msg = std::format("{}: {} camera samples, {:.1f} s", path.filename().string(), cams.size(),
                               cams.empty() ? 0.0 : (cams.back().t - cams.front().t) / 1000.0);
-            g_loadPlace = nullptr;
+            g_loadPlace = nullptr; FinishPlaces(cams);
             { std::lock_guard<std::mutex> lk(g_mx); g_cam = std::move(cams); g_status = msg; g_place = pl; }
             g_pos = 0; Log(msg); g_loading = false; return;
         }
@@ -216,7 +237,7 @@ namespace {
             msg += std::format("{}: {} blocks, {} camera samples, {:.1f} s", path.filename().string(), blocks, cams.size(),
                                cams.empty() ? 0.0 : (cams.back().t - cams.front().t) / 1000.0);
         }
-        g_loadPlace = nullptr;
+        g_loadPlace = nullptr; FinishPlaces(cams);
         {
             std::lock_guard<std::mutex> lk(g_mx);
             g_cam = std::move(cams); g_status = msg; g_place = pl;
@@ -340,6 +361,8 @@ namespace {
     Origin g_origin;
     std::atomic<bool> g_busy{ false }, g_cancel{ false }, g_traveled{ false };
     std::atomic<bool> g_auto{ true };
+    std::atomic<bool> g_travelBusy{ false };   // a zone change during playback is in progress: the recording waits
+    std::atomic<int> g_curPlaceIdx{ -1 };
     std::string g_note;   // short status line for the UI (game thread + worker, guarded by g_mx)
     void Note(const std::string& s) { std::lock_guard<std::mutex> lk(g_mx); g_note = s; Log(s); }
 
@@ -400,15 +423,17 @@ namespace {
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
         InstallHook(pc->cameraStates[RE::CameraState::kFree].get());
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
-        g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_play = true;
+        g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_travelBusy = false; g_play = true;
         Log("Camera takeover started");
     }
     void ReturnHome() {
         if (!g_traveled.load()) return;
         Origin o = g_origin;
         if (!o.valid) { Note("Playback finished. Could not return: the starting place had no editor id."); g_traveled = false; return; }
-        g_busy = true; g_cancel = false;
+        g_busy = true;
         std::thread([o] {
+            for (int i = 0; i < 400 && g_travelBusy.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            g_cancel = false;
             Note("Returning to where you started...");
             bool ok = TravelTo(o.interior, o.cellEd, o.wsEd, o.x, o.y, o.z);
             Note(ok ? "Back at the starting place." : "Could not confirm the return; check where you are.");
@@ -417,13 +442,18 @@ namespace {
     }
     void Stop() {
         g_play = false;
+        if (g_travelBusy.load()) g_cancel = true;
         if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
         Log("Camera released");
         if (g_auto.load()) ReturnHome();
     }
     void Start() {
         if (g_cam.size() < 2 || g_busy.load()) return;
-        Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place; }
+        Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place;
+            int idx = -1; for (int i = 0; i < (int)g_places.size(); i++) if (g_places[i].rel <= g_pos.load() + 0.05) idx = i;
+            if (idx < 0 && !g_places.empty()) idx = 0;
+            if (idx >= 0) p = g_places[idx].p;
+            g_curPlaceIdx = idx; }
         const bool canTravel = g_auto.load() && p.valid && (p.interior ? !p.cellEd.empty() : !p.wsEd.empty());
         if (!canTravel) {
             Note(g_auto.load() ? "No usable place information in this recording: playing from where you stand." : "Auto-travel is off: playing from where you stand.");
@@ -445,11 +475,35 @@ namespace {
         }).detach();
     }
 
+    // Called every frame during playback: when the recording crosses into another interior or worldspace,
+    // pause the recording, take the player there, then carry on.
+    void CheckZoneChange() {
+        PlaceEv ev; int idx = -1;
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            for (int i = 0; i < (int)g_places.size(); i++) if (g_places[i].rel <= g_pos.load() + 0.05) idx = i;
+            if (idx < 0 || idx == g_curPlaceIdx.load()) return;
+            ev = g_places[idx];
+        }
+        g_curPlaceIdx = idx;
+        auto here = CaptureHere(); if (!here.valid) return;
+        const std::string hereKey = here.interior ? "I:" + here.cellEd : "W:" + here.wsEd;
+        if (hereKey == ev.key) return;
+        g_travelBusy = true; g_traveled = true; g_cancel = false;
+        std::thread([ev] {
+            Note("The recording moves to " + (ev.p.interior ? ev.p.cellName : ev.p.wsName) + ": taking you there...");
+            bool ok = TravelTo(ev.p.interior, ev.p.cellEd, ev.p.wsEd, ev.p.x, ev.p.y, ev.p.z);
+            Note(ok ? "Arrived, playback continues." : "Zone change not confirmed; playback continues.");
+            g_travelBusy = false;
+        }).detach();
+    }
+
     // Runs on the game thread, inside the engine's own camera update (see the hook below), once per frame.
     void Tick() {
         if (g_play.load()) {
             auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (g_lastTick > 0 && !g_paused.load()) g_pos = g_pos.load() + (now - g_lastTick) * g_speed;
+            if (!g_travelBusy.load()) CheckZoneChange();
+            if (g_lastTick > 0 && !g_paused.load() && !g_travelBusy.load()) g_pos = g_pos.load() + (now - g_lastTick) * g_speed;
             g_lastTick = now;
             float c[7];
             const bool more = Sample(g_pos.load(), c);
@@ -473,7 +527,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.9 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.10 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -507,6 +561,7 @@ namespace {
                 Text("The camera will fly to the recorded world position wherever you are (nothing may be loaded there).");
                 Text("Record again with Director Mode: Recorder build 20 or newer.");
             }
+            { std::lock_guard<std::mutex> lk(g_mx); if (g_places.size() > 1) Text("Zone changes in this recording: %d (the Editor takes you through them during playback)", (int)g_places.size() - 1); }
             bool a = g_auto.load();
             if (Checkbox("Auto-travel: go to the recorded place on Play, return when done", &a)) g_auto = a;
             std::string n; { std::lock_guard<std::mutex> lk(g_mx); n = g_note; }
@@ -530,7 +585,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.9 loaded");
+    Log("Director Mode: Editor 0.10 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

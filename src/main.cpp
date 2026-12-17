@@ -93,8 +93,6 @@ namespace {
         return (r == Z_STREAM_END) && z.total_out == rawLen;
     }
 
-    constexpr double SCV[7] = { 100, 100, 100, 1e4, 1e4, 1e4, 1e3 };            // actor x y z ax ay az sc
-    constexpr double SCB[8] = { 1e3, 1e3, 1e3, 1e3, 10, 10, 10, 1e3 };          // bone qx qy qz qw tx ty tz scale
     // The recorded player: position/angle per sample, plus bones when that sample carried them.
     struct ActKey { std::int64_t t = 0; float v[7] = {}; bool hasB = false; std::vector<std::array<float, 8>> b; };
     std::vector<ActKey> g_track;                 // guarded by g_mx

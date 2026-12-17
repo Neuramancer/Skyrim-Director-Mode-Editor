@@ -422,7 +422,7 @@ namespace {
         for (int i = 0; i < 240 && !g_cancel.load(); i++) {              // up to 60 s
             if (OnGame([=] { return ArrivedAt(interior, cellEd, wsEd); })) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2000));   // let the world settle
-                OnGame([=] { if (auto pc = RE::PlayerCharacter::GetSingleton()) pc->SetPosition(RE::NiPoint3{ (float)x, (float)y, (float)z + 5.f }); return true; });
+                OnGame([=] { if (auto pc = RE::PlayerCharacter::GetSingleton()) pc->SetPosition(RE::NiPoint3{ (float)x, (float)y, (float)z + 5.f }, true); return true; });
                 std::this_thread::sleep_for(std::chrono::milliseconds(1500));
                 return true;
             }

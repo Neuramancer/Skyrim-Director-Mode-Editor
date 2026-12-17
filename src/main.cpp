@@ -135,6 +135,15 @@ namespace {
             if (!out.empty() && out.back().key == e.key) continue;
             if (e.key.size() <= 2) continue;   // no editor id: cannot travel there
             e.rel = std::max(0.0, (e.t - t0) / 1000.0);
+            // The recording has no camera samples while the game loads. If this change falls inside such a gap,
+            // start the travel right where the gap begins (the camera is held there), not at the end of it.
+            {
+                auto it = std::upper_bound(cams.begin(), cams.end(), (std::int64_t)e.t, [](std::int64_t v, const CamKey& k) { return v < k.t; });
+                if (it != cams.begin() && it != cams.end()) {
+                    const CamKey& a = *(it - 1); const CamKey& b = *it;
+                    if (b.t - a.t > 1500) e.rel = (a.t - t0) / 1000.0 + 0.1;
+                }
+            }
             out.push_back(e);
         }
         std::lock_guard<std::mutex> lk(g_mx); g_places = std::move(out);
@@ -318,6 +327,7 @@ namespace {
         if (it == g_cam.begin()) { std::memcpy(out, g_cam.front().c, 28); return true; }
         if (it == g_cam.end()) { std::memcpy(out, g_cam.back().c, 28); return false; }
         const CamKey& b = *it; const CamKey& a = *(it - 1);
+        if (b.t - a.t > 1500) { std::memcpy(out, a.c, 28); return true; }   // a load gap: hold the last view instead of flying across the world
         const float u = b.t > a.t ? float(t - a.t) / float(b.t - a.t) : 0.f;
         for (int i = 0; i < 3; i++) out[i] = a.c[i] + (b.c[i] - a.c[i]) * u;
         float dot = 0; for (int i = 3; i < 7; i++) dot += a.c[i] * b.c[i];
@@ -515,7 +525,7 @@ namespace {
     void Tick() {
         if (g_play.load()) {
             auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (!g_travelBusy.load()) CheckZoneChange();
+            if (!g_travelBusy.load() && g_auto.load()) CheckZoneChange();
             if (g_lastTick > 0 && !g_paused.load() && !g_travelBusy.load()) g_pos = g_pos.load() + (now - g_lastTick) * g_speed;
             g_lastTick = now;
             float c[7];
@@ -540,7 +550,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.11 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.12 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -598,7 +608,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.11 loaded");
+    Log("Director Mode: Editor 0.12 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

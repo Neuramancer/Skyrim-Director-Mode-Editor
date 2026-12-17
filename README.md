@@ -2,7 +2,7 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.11)
+## Existing features (as of 0.12)
 - Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
@@ -11,6 +11,10 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+### 0.12
+- Fixed: with "Auto-travel" unticked, the Editor still moved you at zone changes. Unticked now means plain camera playback: no travelling at all, no return.
+- Fixed: the camera flying "out and out" across the world during a door/gate transition. The recording has no camera samples while the game loads, so the Editor drew a straight line between the view before the door and the view after it. It now holds the last view during such a gap and starts the travel at the beginning of the gap, then continues from the first view inside.
+- Note: "return to where you started" returns you to wherever you were when Play was pressed. If an earlier test left you in the tavern, that is where you come back to.
 ### 0.11
 - Fixed: the game crashed as soon as Play was pressed in 0.10. Travel ran console commands (`coc`/`cow`) through a script, and that call crashed inside the game. Travel now uses the game's own "center on cell" function (the code behind `coc`) with the recorded cell id, then places you at the recorded position. No console scripts are used any more.
 - Needs the recording's `place` line to carry the cell id (`cq`, written by Recorder build 20 and newer). If the cell cannot be found, the Editor logs it and plays from where you stand.

@@ -93,6 +93,16 @@ namespace {
         return (r == Z_STREAM_END) && z.total_out == rawLen;
     }
 
+    constexpr double SCV[7] = { 100, 100, 100, 1e4, 1e4, 1e4, 1e3 };            // actor x y z ax ay az sc
+    constexpr double SCB[8] = { 1e3, 1e3, 1e3, 1e3, 10, 10, 10, 1e3 };          // bone qx qy qz qw tx ty tz scale
+    // The recorded player: position/angle per sample, plus bones when that sample carried them.
+    struct ActKey { std::int64_t t = 0; float v[7] = {}; bool hasB = false; std::vector<std::array<float, 8>> b; };
+    std::vector<ActKey> g_track;                 // guarded by g_mx
+    std::vector<std::string> g_trackBones;       // bone names for the recorded player (guarded by g_mx)
+    std::vector<ActKey> g_loadTrackBuf;          // filled while a file is read
+    std::vector<std::string> g_loadBones;
+    std::uint32_t g_loadPlayerId = 0;
+    std::vector<ActKey>* g_loadTrack = nullptr;
     struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
 
     // Where the recording happened (from the Recorder's first "place" line).
@@ -150,8 +160,40 @@ namespace {
     }
     Place* g_loadPlace = nullptr;   // filled while a file is read
 
+    // The player's actor event gives her id; her skeleton line gives the bone names (in the order of the "b" rows).
+    void NoteActor(const char* line, std::size_t n) {
+        if (n < 20 || line[0] != '{') return;
+        if (std::strncmp(line, "{\"ev\":\"actor\"", 13) == 0) {
+            std::string l(line, n);
+            if (JsonNum(l, "pc") != 0 && !g_loadPlayerId) g_loadPlayerId = (std::uint32_t)JsonNum(l, "id");
+            return;
+        }
+        if (g_loadPlayerId && std::strncmp(line, "{\"skeleton\":", 13) == 0) {
+            std::string l(line, n);
+            if ((std::uint32_t)JsonNum(l, "id") != g_loadPlayerId) return;
+            auto p = l.find("\"bones\":["); if (p == std::string::npos) return;
+            p += 9; std::vector<std::string> names;
+            while (p < l.size() && l[p] != ']') {
+                if (l[p] == '"') {
+                    ++p; std::string nm;
+                    while (p < l.size() && l[p] != '"') { if (l[p] == '\\' && p + 1 < l.size()) ++p; nm += l[p++]; }
+                    names.push_back(nm);
+                }
+                ++p;
+            }
+            if (!names.empty()) g_loadBones = names;
+        }
+    }
+    void StartTrack() { g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
+    void FinishTrack() {
+        g_loadTrack = nullptr;
+        std::lock_guard<std::mutex> lk(g_mx);
+        g_track = std::move(g_loadTrackBuf); g_loadTrackBuf.clear(); g_trackBones = g_loadBones;
+    }
+
     // A sample line: {"t":N,[extra keys,]"cam":[x,y,z,qx,qy,qz,qw],...}
     bool ParseCamLine(const char* line, std::size_t n, std::vector<CamKey>& cams) {
+        NoteActor(line, n);
         if (g_loadPlace) NotePlace(line, n, *g_loadPlace);
         if (n < 12 || std::strncmp(line, "{\"t\":", 5) != 0) return false;
         std::string tmp(line, std::min<std::size_t>(n, 400));   // the camera is always near the start of the line
@@ -211,6 +253,16 @@ namespace {
                     auto n = Rd(sv[F]); s.f[g].resize(n);
                     for (std::uint64_t i = 0; i < n; i++) s.f[g][i] += Rz(sv[F]);
                 }
+                if (g_loadTrack && g_loadPlayerId && id == g_loadPlayerId) {
+                    ActKey k; k.t = t;
+                    for (int i = 0; i < 7; i++) k.v[i] = (float)(s.v[i] / SCV[i]);
+                    k.hasB = (fl & 1) != 0;
+                    if (k.hasB) {
+                        k.b.resize(s.b.size());
+                        for (std::size_t i = 0; i < s.b.size(); i++) for (int q = 0; q < 8; q++) k.b[i][q] = (float)(s.b[i][q] / SCB[q]);
+                    }
+                    g_loadTrack->push_back(std::move(k));
+                }
             }
         }
         return true;
@@ -218,7 +270,7 @@ namespace {
 
     void LoadFile(fs::path path) {
         g_loading = true;
-        Place pl; g_loadPlace = &pl; g_loadEv.clear();
+        Place pl; g_loadPlace = &pl; g_loadEv.clear(); StartTrack();
         std::vector<CamKey> cams;
         std::string msg;
         if (path.extension() == ".jsonl") {   // plain recording: stream it, keep only the camera
@@ -229,7 +281,7 @@ namespace {
             }
             msg = std::format("{}: {} camera samples, {:.1f} s", path.filename().string(), cams.size(),
                               cams.empty() ? 0.0 : (cams.back().t - cams.front().t) / 1000.0);
-            g_loadPlace = nullptr; FinishPlaces(cams);
+            g_loadPlace = nullptr; FinishPlaces(cams); FinishTrack();
             { std::lock_guard<std::mutex> lk(g_mx); g_cam = std::move(cams); g_status = msg; g_place = pl; }
             g_pos = 0; Log(msg); g_loading = false; return;
         }
@@ -246,7 +298,7 @@ namespace {
             msg += std::format("{}: {} blocks, {} camera samples, {:.1f} s", path.filename().string(), blocks, cams.size(),
                                cams.empty() ? 0.0 : (cams.back().t - cams.front().t) / 1000.0);
         }
-        g_loadPlace = nullptr; FinishPlaces(cams);
+        g_loadPlace = nullptr; FinishPlaces(cams); FinishTrack();
         {
             std::lock_guard<std::mutex> lk(g_mx);
             g_cam = std::move(cams); g_status = msg; g_place = pl;
@@ -404,6 +456,29 @@ namespace {
         o.valid = o.interior ? !o.cellEd.empty() : !o.wsEd.empty();
         return o;
     }
+    // The starting place is also kept in a small file, so a crash or quit mid-playback cannot lose it.
+    Origin g_saved;
+    fs::path StartFile() { return EdDir() / "start.txt"; }
+    void SaveStart(const Origin& o) {
+        std::ofstream f(StartFile(), std::ios::trunc);
+        f << "interior=" << (o.interior ? 1 : 0) << "\ncellEd=" << o.cellEd << "\nwsEd=" << o.wsEd << "\ncellQ=" << o.cellQ
+          << "\nx=" << o.x << "\ny=" << o.y << "\nz=" << o.z << "\n";
+    }
+    void ClearStart() { std::error_code ec; fs::remove(StartFile(), ec); g_saved = Origin{}; }
+    void LoadStart() {
+        g_saved = Origin{};
+        std::ifstream f(StartFile()); if (!f) return;
+        Origin o; std::string ln;
+        while (std::getline(f, ln)) {
+            auto eq = ln.find('='); if (eq == std::string::npos) continue;
+            const std::string k = ln.substr(0, eq), v = ln.substr(eq + 1);
+            if (k == "interior") o.interior = v == "1"; else if (k == "cellEd") o.cellEd = v; else if (k == "wsEd") o.wsEd = v;
+            else if (k == "cellQ") o.cellQ = v; else if (k == "x") o.x = std::atof(v.c_str()); else if (k == "y") o.y = std::atof(v.c_str()); else if (k == "z") o.z = std::atof(v.c_str());
+        }
+        o.valid = o.interior ? !o.cellEd.empty() : !o.wsEd.empty();
+        g_saved = o;
+        if (o.valid) Log("A saved starting place was found: " + (o.interior ? o.cellEd : o.wsEd));
+    }
     bool IsLoading() {
         auto ui = RE::UI::GetSingleton();
         return ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
@@ -441,16 +516,86 @@ namespace {
         return false;
     }
 
+    // ---- stand-in actor: a copy of the player's character that follows the recorded player path
+    std::atomic<bool> g_useStandIn{ true }, g_poseBones{ true };
+    RE::ObjectRefHandle g_standIn;
+    std::vector<RE::BSFixedString> g_boneKeys;   // game thread only
+    bool g_boneLogged = false;
+    void RemoveStandIn() {   // game thread
+        if (auto r = g_standIn.get()) { r->Disable(); r->SetDelete(true); Log("Stand-in removed"); }
+        g_standIn.reset();
+    }
+    void SpawnStandIn() {    // game thread
+        RemoveStandIn();
+        if (!g_useStandIn.load()) return;
+        { std::lock_guard<std::mutex> lk(g_mx); if (g_track.empty()) { Log("No player track in this recording: no stand-in"); return; } }
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
+        auto base = pc->GetActorBase(); if (!base) return;
+        auto ref = pc->PlaceObjectAtMe(base, false);
+        if (!ref) { Log("Stand-in: the game would not create the copy"); return; }
+        g_standIn = ref->GetHandle();
+        if (auto a = ref->As<RE::Actor>()) a->EnableAI(false);   // stops it walking off or reacting; it is not hidden
+        g_boneKeys.clear(); g_boneLogged = false;
+        { std::lock_guard<std::mutex> lk(g_mx); for (auto& nm : g_trackBones) g_boneKeys.emplace_back(nm.c_str()); }
+        Log("Stand-in spawned");
+    }
+    bool SampleTrack(double sec, float v[7], std::vector<std::array<float, 8>>& bones) {
+        std::lock_guard<std::mutex> lk(g_mx);
+        if (g_track.empty() || g_cam.empty()) return false;
+        const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
+        auto it = std::upper_bound(g_track.begin(), g_track.end(), t, [](std::int64_t x, const ActKey& k) { return x < k.t; });
+        const std::size_t ia = it == g_track.begin() ? 0 : (std::size_t)(it - g_track.begin()) - 1;
+        const ActKey& a = g_track[ia];
+        if (it != g_track.end() && it != g_track.begin() && it->t - a.t <= 1500 && it->t > a.t) {
+            const ActKey& b = *it; const float u = float(t - a.t) / float(b.t - a.t);
+            for (int i = 0; i < 3; i++) v[i] = a.v[i] + (b.v[i] - a.v[i]) * u;
+            v[3] = a.v[3]; v[4] = a.v[4]; v[6] = a.v[6];
+            float d = b.v[5] - a.v[5];
+            while (d > 3.14159265f) d -= 6.2831853f;
+            while (d < -3.14159265f) d += 6.2831853f;
+            v[5] = a.v[5] + d * u;
+        } else for (int i = 0; i < 7; i++) v[i] = a.v[i];
+        bones.clear();
+        for (std::size_t j = ia + 1, n = 0; j > 0 && n < 30; --j, ++n) if (g_track[j - 1].hasB) { bones = g_track[j - 1].b; break; }
+        return true;
+    }
+    void UpdateStandIn(double sec) {   // game thread, inside Tick
+        auto ref = g_standIn.get(); if (!ref) return;
+        auto a = ref->As<RE::Actor>(); if (!a) return;
+        float v[7]; std::vector<std::array<float, 8>> bones;
+        if (!SampleTrack(sec, v, bones)) return;
+        a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] }, true);
+        a->SetRotationZ(v[5]);
+        if (g_poseBones.load() && !bones.empty()) {
+            if (auto* root = a->Get3D()) {
+                std::size_t found = 0;
+                const std::size_t n = std::min(bones.size(), g_boneKeys.size());
+                for (std::size_t i = 0; i < n; i++) {
+                    if (auto* nd = root->GetObjectByName(g_boneKeys[i])) {
+                        const auto& b = bones[i];
+                        nd->local.rotate = FromQuat(b[0], b[1], b[2], b[3]);
+                        nd->local.translate = { b[4], b[5], b[6] };
+                        nd->local.scale = b[7];
+                        found++;
+                    }
+                }
+                RE::NiUpdateData ud{}; root->Update(ud);
+                if (!g_boneLogged) { g_boneLogged = true; Log(std::format("Stand-in bones: {} of {} found on the copy", found, n)); }
+            }
+        }
+    }
+
     void BeginCamera() {
         if (g_cam.size() < 2) return;
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
         InstallHook(pc->cameraStates[RE::CameraState::kFree].get());
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
         g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_travelBusy = false; g_play = true;
+        SpawnStandIn();
         Log("Camera takeover started");
     }
     void ReturnHome() {
-        if (!g_traveled.load()) return;
+        if (!g_traveled.load()) { if (g_saved.valid) ClearStart(); return; }
         Origin o = g_origin;
         if (!o.valid) { Note("Playback finished. Could not return: the starting place had no editor id."); g_traveled = false; return; }
         g_busy = true;
@@ -459,7 +604,8 @@ namespace {
             g_cancel = false;
             Note("Returning to where you started...");
             bool ok = TravelTo(o.interior, o.cellEd, o.wsEd, o.cellQ, o.x, o.y, o.z);
-            Note(ok ? "Back at the starting place." : "Could not confirm the return; check where you are.");
+            Note(ok ? "Back at the starting place." : "Could not confirm the return; check where you are (the saved start is kept).");
+            if (ok) ClearStart();
             g_traveled = false; g_busy = false;
         }).detach();
     }
@@ -468,6 +614,7 @@ namespace {
         if (g_travelBusy.load()) g_cancel = true;
         if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
         Log("Camera released");
+        SKSE::GetTaskInterface()->AddTask([] { RemoveStandIn(); });
         if (g_auto.load()) ReturnHome();
     }
     void Start() {
@@ -482,9 +629,11 @@ namespace {
             Note(g_auto.load() ? "No usable place information in this recording: playing from where you stand." : "Auto-travel is off: playing from where you stand.");
             BeginCamera(); return;
         }
-        g_origin = CaptureHere();
-        const bool already = g_origin.valid && (p.interior ? (g_origin.interior && g_origin.cellEd == p.cellEd) : (!g_origin.interior && g_origin.wsEd == p.wsEd));
-        if (already) { Note("Already in the recorded place."); g_traveled = false; BeginCamera(); return; }
+        Origin here = CaptureHere();
+        const bool already = here.valid && (p.interior ? (here.interior && here.cellEd == p.cellEd) : (!here.interior && here.wsEd == p.wsEd));
+        if (g_saved.valid) { g_origin = g_saved; Note("Keeping your earlier saved starting place as home."); }
+        else { g_origin = here; if (here.valid) { g_saved = here; SaveStart(here); Log("Starting place saved to start.txt"); } }
+        if (already) { Note(g_saved.valid && !(g_saved.x == here.x && g_saved.y == here.y) ? "Already in the recorded place; you will be returned to your saved start." : "Already in the recorded place."); g_traveled = g_origin.valid; BeginCamera(); return; }
         g_busy = true; g_cancel = false;
         std::thread([p] {
             Note("Travelling to the recorded place...");
@@ -515,7 +664,9 @@ namespace {
         g_travelBusy = true; g_traveled = true; g_cancel = false;
         std::thread([ev] {
             Note("The recording moves to " + (ev.p.interior ? ev.p.cellName : ev.p.wsName) + ": taking you there...");
+            OnGame([] { RemoveStandIn(); return true; });
             bool ok = TravelTo(ev.p.interior, ev.p.cellEd, ev.p.wsEd, ev.p.cellQ, ev.p.x, ev.p.y, ev.p.z);
+            OnGame([] { SpawnStandIn(); return true; });
             Note(ok ? "Arrived, playback continues." : "Zone change not confirmed; playback continues.");
             g_travelBusy = false;
         }).detach();
@@ -536,6 +687,7 @@ namespace {
                 root->local.rotate = FromQuat(c[3], c[4], c[5], c[6]);
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
+            if (!g_travelBusy.load()) UpdateStandIn(g_pos.load());
             ++g_ticks;
             if (now - g_lastDiag > 2.0) {
                 g_lastDiag = now;
@@ -550,7 +702,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.12 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.13 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -587,6 +739,17 @@ namespace {
             { std::lock_guard<std::mutex> lk(g_mx); if (g_places.size() > 1) Text("Zone changes in this recording: %d (the Editor takes you through them during playback)", (int)g_places.size() - 1); }
             bool a = g_auto.load();
             if (Checkbox("Auto-travel: go to the recorded place on Play, return when done", &a)) g_auto = a;
+            bool su = g_useStandIn.load(); if (Checkbox("Stand-in: show a copy of your character that follows the recorded path", &su)) g_useStandIn = su;
+            bool pb = g_poseBones.load(); if (Checkbox("Move the stand-in's bones from the recording (experimental)", &pb)) g_poseBones = pb;
+            { std::lock_guard<std::mutex> lk(g_mx); Text("Player track in this recording: %d samples, %d bones", (int)g_track.size(), (int)g_trackBones.size()); }
+            if (g_saved.valid) {
+                Text("Saved starting place: %s (%.0f, %.0f, %.0f)", (g_saved.interior ? g_saved.cellEd : g_saved.wsEd).c_str(), g_saved.x, g_saved.y, g_saved.z);
+                if (!g_play.load() && !g_busy.load()) {
+                    if (Button("Return to saved start")) { g_origin = g_saved; g_traveled = true; ReturnHome(); }
+                    SameLine();
+                    if (Button("Forget saved start")) ClearStart();
+                }
+            }
             std::string n; { std::lock_guard<std::mutex> lk(g_mx); n = g_note; }
             if (!n.empty()) Text("%s", n.c_str());
             if (g_busy.load() && Button("Cancel travel")) g_cancel = true;
@@ -608,7 +771,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.12 loaded");
+    Log("Director Mode: Editor 0.13 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -617,6 +780,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             Rescan();
+            LoadStart();
             if (SKSEMenuFramework::IsInstalled()) {
                 SKSEMenuFramework::SetSection("Director Mode: Editor");
                 SKSEMenuFramework::AddSectionItem("Playback", RenderPanel);

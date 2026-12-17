@@ -96,7 +96,7 @@ namespace {
     struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
 
     // Where the recording happened (from the Recorder's first "place" line).
-    struct Place { bool valid = false, interior = false; std::string cellEd, wsEd, cellName, wsName; double x = 0, y = 0, z = 0; };
+    struct Place { bool valid = false, interior = false; std::string cellEd, wsEd, cellName, wsName, cellQ; double x = 0, y = 0, z = 0; };
     Place g_place;
     struct PlaceEv { double t = 0, rel = 0; Place p; std::string key; };
     std::vector<PlaceEv> g_places;      // zone changes in the recording (guarded by g_mx), one per real change
@@ -119,7 +119,7 @@ namespace {
         if (n < 20 || std::strncmp(line, kTag, sizeof(kTag) - 1) != 0) return;
         std::string l(line, n);
         PlaceEv ev; Place& p = ev.p;
-        p.cellEd = JsonStr(l, "ce"); p.wsEd = JsonStr(l, "we"); p.cellName = JsonStr(l, "cn"); p.wsName = JsonStr(l, "wn");
+        p.cellEd = JsonStr(l, "ce"); p.wsEd = JsonStr(l, "we"); p.cellName = JsonStr(l, "cn"); p.wsName = JsonStr(l, "wn"); p.cellQ = JsonStr(l, "cq");
         p.interior = JsonNum(l, "int") != 0; p.x = JsonNum(l, "x"); p.y = JsonNum(l, "y"); p.z = JsonNum(l, "z");
         p.valid = true; ev.t = JsonNum(l, "t");
         ev.key = p.interior ? "I:" + p.cellEd : "W:" + p.wsEd;
@@ -345,19 +345,8 @@ namespace {
         Log("Free camera hook installed");
     }
 
-    void RunConsole(const std::string& cmd) {
-        SKSE::GetTaskInterface()->AddTask([cmd] {
-            auto factory = RE::IFormFactory::GetConcreteFormFactoryByType<RE::Script>();
-            auto script = factory ? factory->Create() : nullptr;
-            if (!script) { Log("Could not create a console script"); return; }
-            script->SetCommand(cmd);
-            script->CompileAndRun(RE::PlayerCharacter::GetSingleton());
-            delete script;
-            Log("Ran console command: " + cmd);
-        });
-    }
     // ---- auto travel: go to the recorded place before playback, come back to where you were afterwards
-    struct Origin { bool valid = false, interior = false; std::string cellEd, wsEd; double x = 0, y = 0, z = 0; };
+    struct Origin { bool valid = false, interior = false; std::string cellEd, wsEd, cellQ; double x = 0, y = 0, z = 0; };
     Origin g_origin;
     std::atomic<bool> g_busy{ false }, g_cancel{ false }, g_traveled{ false };
     std::atomic<bool> g_auto{ true };
@@ -374,12 +363,32 @@ namespace {
         if (fu.wait_for(std::chrono::duration<double>(timeoutSec)) != std::future_status::ready) return decltype(f()){};
         return fu.get();
     }
+    // "Plugin.esp|LOCALID" for a form, same text the Recorder writes (cq / bq).
+    std::string QualifiedId(const RE::TESForm* f) {
+        if (!f) return {};
+        auto id = f->GetFormID();
+        const RE::TESFile* file = f->GetFile(0);
+        if (!file) return {};
+        const std::uint32_t local = (id >> 24) == 0xFE ? (id & 0xFFF) : (id & 0xFFFFFF);
+        return std::format("{}|{:X}", file->GetFilename(), local);
+    }
+    RE::TESObjectCELL* FindCell(const std::string& q, const std::string& editorId) {
+        if (auto bar = q.find('|'); bar != std::string::npos && bar > 0) {
+            char* end = nullptr;
+            const auto local = (RE::FormID)std::strtoul(q.c_str() + bar + 1, &end, 16);
+            if (auto dh = RE::TESDataHandler::GetSingleton())
+                if (auto c = dh->LookupForm<RE::TESObjectCELL>(local, std::string_view(q.data(), bar))) return c;
+        }
+        if (!editorId.empty()) return RE::TESForm::LookupByEditorID<RE::TESObjectCELL>(editorId);
+        return nullptr;
+    }
     Origin CaptureHere() {
         Origin o;
         auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return o;
         auto cell = pc->GetParentCell(); if (!cell) return o;
         o.interior = cell->IsInteriorCell();
         if (auto e = cell->GetFormEditorID()) o.cellEd = e;
+        o.cellQ = QualifiedId(cell);
         if (auto ws = pc->GetWorldspace()) if (auto e = ws->GetFormEditorID()) o.wsEd = e;
         auto p = pc->GetPosition(); o.x = p.x; o.y = p.y; o.z = p.z;
         o.valid = o.interior ? !o.cellEd.empty() : !o.wsEd.empty();
@@ -398,18 +407,22 @@ namespace {
         if (interior) return here.interior && here.cellEd == cellEd;
         return !here.interior && here.wsEd == wsEd;
     }
-    void ConsoleNow(const std::string& cmd) { OnGame([cmd] { RunConsole(cmd); return true; }); }
     // Travels (coc / cow), waits for the load, then puts the player at x,y,z. Worker thread only.
-    bool TravelTo(bool interior, const std::string& cellEd, const std::string& wsEd, double x, double y, double z) {
-        if (interior) ConsoleNow("coc " + cellEd);
-        else ConsoleNow(std::format("cow {} {} {}", wsEd, (int)std::floor(x / 4096.0), (int)std::floor(y / 4096.0)));
+    bool TravelTo(bool interior, const std::string& cellEd, const std::string& wsEd, const std::string& cellQ, double x, double y, double z) {
+        // The engine's own "center on cell" (what coc uses), no console script. Runs on the game thread.
+        const bool started = OnGame([=] {
+            auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return false;
+            auto cell = FindCell(cellQ, interior ? cellEd : std::string());
+            if (!cell) { Log("Travel: could not find the recorded cell (" + cellQ + " / " + cellEd + ")"); return false; }
+            Log("Travel: moving the player to the recorded cell");
+            return pc->CenterOnCell(cell);
+        });
+        if (!started) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // let the load screen start
         for (int i = 0; i < 240 && !g_cancel.load(); i++) {              // up to 60 s
             if (OnGame([=] { return ArrivedAt(interior, cellEd, wsEd); })) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2000));   // let the world settle
-                ConsoleNow(std::format("player.setpos x {:.1f}", x));
-                ConsoleNow(std::format("player.setpos y {:.1f}", y));
-                ConsoleNow(std::format("player.setpos z {:.1f}", z + 5.0));
+                OnGame([=] { if (auto pc = RE::PlayerCharacter::GetSingleton()) pc->SetPosition(RE::NiPoint3{ (float)x, (float)y, (float)z + 5.f }); return true; });
                 std::this_thread::sleep_for(std::chrono::milliseconds(1500));
                 return true;
             }
@@ -435,7 +448,7 @@ namespace {
             for (int i = 0; i < 400 && g_travelBusy.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(200));
             g_cancel = false;
             Note("Returning to where you started...");
-            bool ok = TravelTo(o.interior, o.cellEd, o.wsEd, o.x, o.y, o.z);
+            bool ok = TravelTo(o.interior, o.cellEd, o.wsEd, o.cellQ, o.x, o.y, o.z);
             Note(ok ? "Back at the starting place." : "Could not confirm the return; check where you are.");
             g_traveled = false; g_busy = false;
         }).detach();
@@ -465,7 +478,7 @@ namespace {
         g_busy = true; g_cancel = false;
         std::thread([p] {
             Note("Travelling to the recorded place...");
-            bool ok = TravelTo(p.interior, p.cellEd, p.wsEd, p.x, p.y, p.z);
+            bool ok = TravelTo(p.interior, p.cellEd, p.wsEd, p.cellQ, p.x, p.y, p.z);
             if (g_cancel.load()) { g_busy = false; return; }
             g_traveled = true;
             if (!ok) { Note("Arrival not confirmed; starting playback anyway."); }
@@ -492,7 +505,7 @@ namespace {
         g_travelBusy = true; g_traveled = true; g_cancel = false;
         std::thread([ev] {
             Note("The recording moves to " + (ev.p.interior ? ev.p.cellName : ev.p.wsName) + ": taking you there...");
-            bool ok = TravelTo(ev.p.interior, ev.p.cellEd, ev.p.wsEd, ev.p.x, ev.p.y, ev.p.z);
+            bool ok = TravelTo(ev.p.interior, ev.p.cellEd, ev.p.wsEd, ev.p.cellQ, ev.p.x, ev.p.y, ev.p.z);
             Note(ok ? "Arrived, playback continues." : "Zone change not confirmed; playback continues.");
             g_travelBusy = false;
         }).detach();
@@ -527,7 +540,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.10 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.11 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -585,7 +598,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.10 loaded");
+    Log("Director Mode: Editor 0.11 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

@@ -576,7 +576,27 @@ namespace {
             v[5] = a.v[5] + d * u;
         } else for (int i = 0; i < 7; i++) v[i] = a.v[i];
         bones.clear();
-        for (std::size_t j = ia + 1, n = 0; j > 0 && n < 30; --j, ++n) if (g_track[j - 1].hasB) { bones = g_track[j - 1].b; break; }
+        std::size_t pj = (std::size_t)-1, nj = (std::size_t)-1;
+        for (std::size_t j = ia + 1, n = 0; j > 0 && n < 30; --j, ++n) if (g_track[j - 1].hasB) { pj = j - 1; break; }
+        if (pj == (std::size_t)-1) return true;
+        bones = g_track[pj].b;
+        for (std::size_t j = pj + 1; j < g_track.size() && j < pj + 30; ++j) if (g_track[j].hasB) { nj = j; break; }
+        if (nj != (std::size_t)-1) {
+            const ActKey& A = g_track[pj]; const ActKey& B = g_track[nj];
+            if (B.t - A.t <= 1500 && B.t > A.t && t >= A.t && A.b.size() == B.b.size()) {
+                const float u = std::min(1.f, float(t - A.t) / float(B.t - A.t));
+                for (std::size_t i = 0; i < bones.size(); i++) {
+                    auto& o = bones[i]; const auto& a = A.b[i]; const auto& b = B.b[i];
+                    const float dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+                    const float sg = dot < 0 ? -1.f : 1.f;
+                    float q[4]; float len = 0;
+                    for (int k = 0; k < 4; k++) { q[k] = a[k] + (sg * b[k] - a[k]) * u; len += q[k] * q[k]; }
+                    len = std::sqrt(len); if (len < 1e-6f) len = 1.f;
+                    for (int k = 0; k < 4; k++) o[k] = q[k] / len;
+                    for (int k = 4; k < 8; k++) o[k] = a[k] + (b[k] - a[k]) * u;
+                }
+            }
+        }
         return true;
     }
     void UpdateStandIn(double sec) {   // game thread, inside Tick
@@ -605,13 +625,75 @@ namespace {
         }
     }
 
+    // ---- freeze the NPCs around you during playback: index, disable, and enable them again afterwards
+    std::atomic<bool> g_freezeNpcs{ true };
+    std::vector<RE::ActorHandle> g_frozen;   // game thread only
+    fs::path FrozenFile() { return EdDir() / "frozen.txt"; }
+    void SaveFrozen() {
+        std::ofstream f(FrozenFile(), std::ios::trunc);
+        for (auto& h : g_frozen) if (auto a = h.get()) f << std::hex << a->GetFormID() << "\n";
+    }
+    void RestoreNpcs() {   // game thread
+        int n = 0;
+        for (auto& h : g_frozen) if (auto a = h.get()) { a->Enable(false); n++; }
+        const bool had = !g_frozen.empty();
+        g_frozen.clear();
+        std::error_code ec; fs::remove(FrozenFile(), ec);
+        if (had) Log(std::format("NPCs restored: {}", n));
+    }
+    void RestoreNpcsFromFile() {   // after a crash or quit: enable everything listed in frozen.txt
+        std::ifstream f(FrozenFile()); if (!f) return;
+        std::string ln; int n = 0;
+        while (std::getline(f, ln)) {
+            const auto id = (RE::FormID)std::strtoul(ln.c_str(), nullptr, 16);
+            if (auto a = RE::TESForm::LookupByID<RE::Actor>(id)) { if (a->IsDisabled()) { a->Enable(false); n++; } }
+        }
+        std::error_code ec; fs::remove(FrozenFile(), ec);
+        Log(std::format("NPCs restored from frozen.txt: {}", n));
+    }
+    void FreezeNpcs() {    // game thread
+        if (!g_freezeNpcs.load()) return;
+        auto pl = RE::ProcessLists::GetSingleton(); auto pc = RE::PlayerCharacter::GetSingleton();
+        if (!pl || !pc) return;
+        RE::Actor* standIn = nullptr;
+        if (auto r = g_standIn.get()) standIn = r->As<RE::Actor>();
+        std::vector<RE::ActorHandle> all;
+        for (auto* arr : { &pl->highActorHandles, &pl->middleHighActorHandles, &pl->middleLowActorHandles, &pl->lowActorHandles })
+            for (auto& h : *arr) all.push_back(h);
+        int n = 0;
+        for (auto& h : all) {
+            auto a = h.get(); if (!a) continue;
+            if (a.get() == pc || a.get() == standIn || a->IsDead() || a->IsDisabled()) continue;
+            a->Disable();
+            g_frozen.push_back(h); n++;
+        }
+        SaveFrozen();
+        Log(std::format("NPCs frozen (disabled until playback ends): {}", n));
+    }
+    // After playback the camera could only turn a limited amount: bring the camera angles back into range.
+    void FixCameraAngles(const char* when) {
+        auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
+        const float two = 6.2831853f;
+        auto wrap = [&](float v) { return std::remainder(v, two); };
+        const bool after = std::string(when) == "after";
+        float tt = 0, tc = 0, fx = 0, fy = 0;
+        if (auto* tps = skyrim_cast<RE::ThirdPersonState*>(pc->cameraStates[RE::CameraState::kThirdPerson].get())) {
+            tt = tps->targetYaw; tc = tps->currentYaw; fx = tps->freeRotation.x; fy = tps->freeRotation.y;
+            if (after) { tps->targetYaw = wrap(tt); tps->currentYaw = wrap(tc); }
+        }
+        Log(std::format("Camera angles {}: player camera yaw {:.2f}, third person target {:.2f} current {:.2f} free {:.2f},{:.2f}", when, pc->yaw, tt, tc, fx, fy));
+        if (after) pc->yaw = wrap(pc->yaw);
+    }
+
     void BeginCamera() {
         if (g_cam.size() < 2) return;
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
+        FixCameraAngles("before");
         InstallHook(pc->cameraStates[RE::CameraState::kFree].get());
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
         g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_travelBusy = false; g_play = true;
         SpawnStandIn();
+        FreezeNpcs();
         Log("Camera takeover started");
     }
     void ReturnHome() {
@@ -636,7 +718,7 @@ namespace {
         if (g_travelBusy.load()) g_cancel = true;
         if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
         Log("Camera released");
-        SKSE::GetTaskInterface()->AddTask([] { RemoveStandIn(); });
+        SKSE::GetTaskInterface()->AddTask([] { RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); });
         if (g_auto.load()) ReturnHome();
     }
     void Start() {
@@ -687,11 +769,11 @@ namespace {
         g_travelBusy = true; g_traveled = true; g_cancel = false;
         std::thread([ev] {
             Note("The recording moves to " + (ev.p.interior ? ev.p.cellName : ev.p.wsName) + ": taking you there...");
-            OnGame([] { RemoveStandIn(); return true; });
+            OnGame([] { RemoveStandIn(); RestoreNpcs(); return true; });
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             for (int i = 0; i < 100 && g_standBusy.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(200));
             bool ok = TravelTo(ev.p.interior, ev.p.cellEd, ev.p.wsEd, ev.p.cellQ, ev.p.x, ev.p.y, ev.p.z);
-            OnGame([] { SpawnStandIn(); return true; });
+            OnGame([] { SpawnStandIn(); FreezeNpcs(); return true; });
             Note(ok ? "Arrived, playback continues." : "Zone change not confirmed; playback continues.");
             g_travelBusy = false;
         }).detach();
@@ -727,7 +809,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.15 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.16 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -765,6 +847,11 @@ namespace {
             bool a = g_auto.load();
             if (Checkbox("Auto-travel: go to the recorded place on Play, return when done", &a)) g_auto = a;
             bool su = g_useStandIn.load(); if (Checkbox("Stand-in: show a copy of your character that follows the recorded path", &su)) g_useStandIn = su;
+            bool fz = g_freezeNpcs.load(); if (Checkbox("Freeze NPCs around you during playback (disabled, then enabled again afterwards)", &fz)) g_freezeNpcs = fz;
+            if (fs::exists(FrozenFile()) && !g_play.load() && !g_busy.load()) {
+                Text("Some NPCs may still be frozen from an earlier run (frozen.txt exists).");
+                if (Button("Restore NPCs")) { SKSE::GetTaskInterface()->AddTask([] { RestoreNpcs(); RestoreNpcsFromFile(); }); }
+            }
             bool pb = g_poseBones.load(); if (Checkbox("Move the stand-in's bones from the recording (experimental)", &pb)) g_poseBones = pb;
             { std::lock_guard<std::mutex> lk(g_mx); Text("Player track in this recording: %d samples, %d bones", (int)g_track.size(), (int)g_trackBones.size()); }
             if (g_saved.valid) {
@@ -796,7 +883,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.15 loaded");
+    Log("Director Mode: Editor 0.16 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

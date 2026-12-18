@@ -2,17 +2,22 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.15)
+## Existing features (as of 0.16)
 - Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
 - Auto-travel to the recorded place on play, through each zone change in the recording, and back at the end (Recorder build 20+ recordings).
 - Saved starting place: the place and position you start from is written to `SKSE\DirectorMode_Editor\start.txt` before any travel. "Return to saved start" and "Forget saved start" buttons in the panel. It is cleared after a successful return.
+- Freeze NPCs: everyone around you is disabled during playback and enabled again afterwards (also at every zone change). The list is saved to frozen.txt in the Editor's SKSE folder; a "Restore NPCs" button appears if it is left over after a crash.
 - Stand-in actor: a copy of your character follows the recorded player's path (position and facing) and, experimentally, her bones, during playback.
 - Camera playback: takes over the game camera and plays the recorded camera path, with pause, time slider and speed.
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+### 0.16
+- New: NPCs around you are indexed and disabled when playback starts (and after each zone change) and enabled again before you leave the area and when playback ends, so nobody attacks you or the stand-in and nobody moves. Checkbox to turn it off. The list is also written to frozen.txt, and a "Restore NPCs" button appears if it is still there after a crash.
+- Improved: the stand-in's bones are now smoothed. The recording holds bones about 10 times a second, so 0.15 jumped from pose to pose; 0.16 blends between the poses before and after the current moment (rotation and position).
+- Diagnostic and fix attempt: after playback, the camera could only be turned a limited amount (about two full turns each way). The Editor now logs the camera's yaw values before and after playback and brings them back into range when playback ends. If the limit is still there, the log lines starting "Camera angles" tell me what is stuck.
 ### 0.15
 - Fixed: the stand-in still showed "0 bones". The recording writes the player's skeleton line before her actor line, so the Editor ignored it. Skeleton lines are now collected for every actor and the player's is picked at the end.
 - Known issue: if the recorded start is in an outdoor cell that the game has not created yet (seen in the Wyrmstooth worldspace), the Editor cannot look the cell up and plays from where you stand ("could not find the recorded cell" in the log). Zone changes into interiors work.

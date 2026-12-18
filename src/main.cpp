@@ -99,6 +99,7 @@ namespace {
     std::vector<std::string> g_trackBones;       // bone names for the recorded player (guarded by g_mx)
     std::vector<ActKey> g_loadTrackBuf;          // filled while a file is read
     std::vector<std::string> g_loadBones;
+    std::map<std::uint32_t, std::vector<std::string>> g_loadSkel;   // every skeleton line, by actor id (it can come before the actor line)
     std::uint32_t g_loadPlayerId = 0;
     std::vector<ActKey>* g_loadTrack = nullptr;
     struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
@@ -166,9 +167,9 @@ namespace {
             if (JsonNum(l, "pc") != 0 && !g_loadPlayerId) g_loadPlayerId = (std::uint32_t)JsonNum(l, "id");
             return;
         }
-        if (g_loadPlayerId && std::strncmp(line, "{\"skeleton\":", 12) == 0) {
+        if (std::strncmp(line, "{\"skeleton\":", 12) == 0) {
             std::string l(line, n);
-            if ((std::uint32_t)JsonNum(l, "id") != g_loadPlayerId) return;
+            const std::uint32_t sid = (std::uint32_t)JsonNum(l, "id");
             auto p = l.find("\"bones\":["); if (p == std::string::npos) return;
             p += 9; std::vector<std::string> names;
             while (p < l.size() && l[p] != ']') {
@@ -179,12 +180,13 @@ namespace {
                 }
                 ++p;
             }
-            if (!names.empty()) g_loadBones = names;
+            if (!names.empty()) g_loadSkel[sid] = names;
         }
     }
-    void StartTrack() { g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
+    void StartTrack() { g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadSkel.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
     void FinishTrack() {
         g_loadTrack = nullptr;
+        if (auto it = g_loadSkel.find(g_loadPlayerId ? g_loadPlayerId : 0x14u); it != g_loadSkel.end()) g_loadBones = it->second;
         std::lock_guard<std::mutex> lk(g_mx);
         g_track = std::move(g_loadTrackBuf); g_loadTrackBuf.clear(); g_trackBones = g_loadBones;
     }
@@ -725,7 +727,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.14 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.15 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -794,7 +796,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.14 loaded");
+    Log("Director Mode: Editor 0.15 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

@@ -2,7 +2,7 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.14)
+## Existing features (as of 0.15)
 - Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
@@ -13,6 +13,9 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+### 0.15
+- Fixed: the stand-in still showed "0 bones". The recording writes the player's skeleton line before her actor line, so the Editor ignored it. Skeleton lines are now collected for every actor and the player's is picked at the end.
+- Known issue: if the recorded start is in an outdoor cell that the game has not created yet (seen in the Wyrmstooth worldspace), the Editor cannot look the cell up and plays from where you stand ("could not find the recorded cell" in the log). Zone changes into interiors work.
 ### 0.14
 - Fixed: game crash when Play was pressed with the slider at the end of a recording. The stand-in copy was created and deleted in the same instant, before the game had built its movement controller. The copy is now removed safely: not before it is 4 s old with its 3D loaded, disabled first, marked for delete 2 s later. Travel waits for the removal to finish.
 - Fixed: the stand-in showed "0 bones". The check that finds the player's skeleton line compared one character too many (same kind of slip as in 0.10). Bone posing can now actually run.

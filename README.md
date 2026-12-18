@@ -2,7 +2,7 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.13)
+## Existing features (as of 0.14)
 - Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
@@ -13,6 +13,12 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+### 0.14
+- Fixed: game crash when Play was pressed with the slider at the end of a recording. The stand-in copy was created and deleted in the same instant, before the game had built its movement controller. The copy is now removed safely: not before it is 4 s old with its 3D loaded, disabled first, marked for delete 2 s later. Travel waits for the removal to finish.
+- Fixed: the stand-in showed "0 bones". The check that finds the player's skeleton line compared one character too many (same kind of slip as in 0.10). Bone posing can now actually run.
+- Fixed: starting Play from somewhere else in the same worldspace (for example Tamriel, away from Solitude) did not travel, so the recorded area stayed as low-detail LOD and the stand-in never loaded. Travel now also happens when you are more than 6000 units from the recorded start.
+- Changed: after arriving, travel waits for the loading screen and the surroundings to finish before playback starts.
+- Stand-in no longer updates until its 3D is loaded.
 ### 0.13
 - New: your starting place is saved to a file (`SKSE\DirectorMode_Editor\start.txt`) the moment you press Play, before the Editor moves you anywhere. If the game crashes or you quit mid-playback, the Editor still knows where home is: the panel shows "Saved starting place" with a "Return to saved start" button (and "Forget saved start").
 - Changed: if a saved start already exists (an earlier run did not get you home), Play keeps that one as home instead of replacing it with wherever you are now (this is what made report 3 end in the tavern). Press "Forget saved start" to drop it.

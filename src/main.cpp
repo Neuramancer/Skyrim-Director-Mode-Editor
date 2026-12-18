@@ -166,7 +166,7 @@ namespace {
             if (JsonNum(l, "pc") != 0 && !g_loadPlayerId) g_loadPlayerId = (std::uint32_t)JsonNum(l, "id");
             return;
         }
-        if (g_loadPlayerId && std::strncmp(line, "{\"skeleton\":", 13) == 0) {
+        if (g_loadPlayerId && std::strncmp(line, "{\"skeleton\":", 12) == 0) {
             std::string l(line, n);
             if ((std::uint32_t)JsonNum(l, "id") != g_loadPlayerId) return;
             auto p = l.find("\"bones\":["); if (p == std::string::npos) return;
@@ -507,6 +507,8 @@ namespace {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2000));   // let the world settle
                 OnGame([=] { if (auto pc = RE::PlayerCharacter::GetSingleton()) pc->SetPosition(RE::NiPoint3{ (float)x, (float)y, (float)z + 5.f }, true); return true; });
                 std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                for (int k = 0; k < 24 && !g_cancel.load() && OnGame([] { return IsLoading(); }); k++) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // let the surroundings stream in
                 return true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -519,9 +521,27 @@ namespace {
     RE::ObjectRefHandle g_standIn;
     std::vector<RE::BSFixedString> g_boneKeys;   // game thread only
     bool g_boneLogged = false;
-    void RemoveStandIn() {   // game thread
-        if (auto r = g_standIn.get()) { r->Disable(); r->SetDelete(true); Log("Stand-in removed"); }
-        g_standIn.reset();
+    std::atomic<double> g_spawnAt{ 0 };
+    std::atomic<bool> g_standBusy{ false };
+    double NowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    // Removing a copy that has only just been created crashed the game (its movement controller did not exist yet).
+    // So: forget the handle now, wait until the copy is at least 4 s old with its 3D loaded, disable it, then mark it for delete 2 s later.
+    void RemoveStandIn() {
+        auto h = g_standIn; g_standIn.reset();
+        if (!h.get()) return;
+        const double born = g_spawnAt.load();
+        g_standBusy = true;
+        std::thread([h, born] {
+            while (NowSec() - born < 4.0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            for (int i = 0; i < 40; i++) {
+                if (OnGame([h] { auto r = h.get(); if (!r) return true; auto a = r->As<RE::Actor>(); return a ? a->Is3DLoaded() : true; })) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            OnGame([h] { if (auto r = h.get()) r->Disable(); return true; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            OnGame([h] { if (auto r = h.get()) { r->SetDelete(true); Log("Stand-in removed"); } return true; });
+            g_standBusy = false;
+        }).detach();
     }
     void SpawnStandIn() {    // game thread
         RemoveStandIn();
@@ -531,7 +551,7 @@ namespace {
         auto base = pc->GetActorBase(); if (!base) return;
         auto ref = pc->PlaceObjectAtMe(base, false);
         if (!ref) { Log("Stand-in: the game would not create the copy"); return; }
-        g_standIn = ref->GetHandle();
+        g_standIn = ref->GetHandle(); g_spawnAt = NowSec();
         if (auto a = ref->As<RE::Actor>()) a->EnableAI(false);   // stops it walking off or reacting; it is not hidden
         g_boneKeys.clear(); g_boneLogged = false;
         { std::lock_guard<std::mutex> lk(g_mx); for (auto& nm : g_trackBones) g_boneKeys.emplace_back(nm.c_str()); }
@@ -559,7 +579,7 @@ namespace {
     }
     void UpdateStandIn(double sec) {   // game thread, inside Tick
         auto ref = g_standIn.get(); if (!ref) return;
-        auto a = ref->As<RE::Actor>(); if (!a) return;
+        auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) return;
         float v[7]; std::vector<std::array<float, 8>> bones;
         if (!SampleTrack(sec, v, bones)) return;
         a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] }, true);
@@ -599,6 +619,8 @@ namespace {
         g_busy = true;
         std::thread([o] {
             for (int i = 0; i < 400 && g_travelBusy.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            for (int i = 0; i < 100 && g_standBusy.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(200));
             g_cancel = false;
             Note("Returning to where you started...");
             bool ok = TravelTo(o.interior, o.cellEd, o.wsEd, o.cellQ, o.x, o.y, o.z);
@@ -628,7 +650,8 @@ namespace {
             BeginCamera(); return;
         }
         Origin here = CaptureHere();
-        const bool already = here.valid && (p.interior ? (here.interior && here.cellEd == p.cellEd) : (!here.interior && here.wsEd == p.wsEd));
+        const bool closeBy = std::hypot(here.x - p.x, here.y - p.y) < 6000.0;   // same worldspace but far away: the recorded area is not loaded
+        const bool already = here.valid && (p.interior ? (here.interior && here.cellEd == p.cellEd) : (!here.interior && here.wsEd == p.wsEd && closeBy));
         if (g_saved.valid) { g_origin = g_saved; Note("Keeping your earlier saved starting place as home."); }
         else { g_origin = here; if (here.valid) { g_saved = here; SaveStart(here); Log("Starting place saved to start.txt"); } }
         if (already) { Note(g_saved.valid && !(g_saved.x == here.x && g_saved.y == here.y) ? "Already in the recorded place; you will be returned to your saved start." : "Already in the recorded place."); g_traveled = g_origin.valid; BeginCamera(); return; }
@@ -663,6 +686,8 @@ namespace {
         std::thread([ev] {
             Note("The recording moves to " + (ev.p.interior ? ev.p.cellName : ev.p.wsName) + ": taking you there...");
             OnGame([] { RemoveStandIn(); return true; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            for (int i = 0; i < 100 && g_standBusy.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(200));
             bool ok = TravelTo(ev.p.interior, ev.p.cellEd, ev.p.wsEd, ev.p.cellQ, ev.p.x, ev.p.y, ev.p.z);
             OnGame([] { SpawnStandIn(); return true; });
             Note(ok ? "Arrived, playback continues." : "Zone change not confirmed; playback continues.");
@@ -700,7 +725,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.13 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.14 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -769,7 +794,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.13 loaded");
+    Log("Director Mode: Editor 0.14 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

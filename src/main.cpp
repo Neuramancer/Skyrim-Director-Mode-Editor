@@ -635,7 +635,7 @@ namespace {
     }
     void RestoreNpcs() {   // game thread
         int n = 0;
-        for (auto& h : g_frozen) if (auto a = h.get()) { a->Enable(false); n++; }
+        for (auto& h : g_frozen) if (auto a = h.get()) { a->EnableAI(true); n++; }
         const bool had = !g_frozen.empty();
         g_frozen.clear();
         std::error_code ec; fs::remove(FrozenFile(), ec);
@@ -646,7 +646,7 @@ namespace {
         std::string ln; int n = 0;
         while (std::getline(f, ln)) {
             const auto id = (RE::FormID)std::strtoul(ln.c_str(), nullptr, 16);
-            if (auto a = RE::TESForm::LookupByID<RE::Actor>(id)) { if (a->IsDisabled()) { a->Enable(false); n++; } }
+            if (auto a = RE::TESForm::LookupByID<RE::Actor>(id)) { if (!a->IsAIEnabled()) { a->EnableAI(true); n++; } }
         }
         std::error_code ec; fs::remove(FrozenFile(), ec);
         Log(std::format("NPCs restored from frozen.txt: {}", n));
@@ -663,12 +663,13 @@ namespace {
         int n = 0;
         for (auto& h : all) {
             auto a = h.get(); if (!a) continue;
-            if (a.get() == pc || a.get() == standIn || a->IsDead() || a->IsDisabled()) continue;
-            a->Disable();
+            if (a.get() == pc || a.get() == standIn || a->IsDead() || !a->IsAIEnabled()) continue;
+            a->StopCombat();
+            a->EnableAI(false);
             g_frozen.push_back(h); n++;
         }
         SaveFrozen();
-        Log(std::format("NPCs frozen (disabled until playback ends): {}", n));
+        Log(std::format("NPCs frozen (AI switched off until playback ends): {}", n));
     }
     // After playback the camera could only turn a limited amount: bring the camera angles back into range.
     void FixCameraAngles(const char* when) {
@@ -809,7 +810,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.16 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.17 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -847,7 +848,7 @@ namespace {
             bool a = g_auto.load();
             if (Checkbox("Auto-travel: go to the recorded place on Play, return when done", &a)) g_auto = a;
             bool su = g_useStandIn.load(); if (Checkbox("Stand-in: show a copy of your character that follows the recorded path", &su)) g_useStandIn = su;
-            bool fz = g_freezeNpcs.load(); if (Checkbox("Freeze NPCs around you during playback (disabled, then enabled again afterwards)", &fz)) g_freezeNpcs = fz;
+            bool fz = g_freezeNpcs.load(); if (Checkbox("Freeze NPCs around you during playback (AI off, back on afterwards)", &fz)) g_freezeNpcs = fz;
             if (fs::exists(FrozenFile()) && !g_play.load() && !g_busy.load()) {
                 Text("Some NPCs may still be frozen from an earlier run (frozen.txt exists).");
                 if (Button("Restore NPCs")) { SKSE::GetTaskInterface()->AddTask([] { RestoreNpcs(); RestoreNpcsFromFile(); }); }
@@ -883,7 +884,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.16 loaded");
+    Log("Director Mode: Editor 0.17 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

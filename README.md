@@ -2,18 +2,20 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.16)
+## Existing features (as of 0.17)
 - Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
 - Auto-travel to the recorded place on play, through each zone change in the recording, and back at the end (Recorder build 20+ recordings).
 - Saved starting place: the place and position you start from is written to `SKSE\DirectorMode_Editor\start.txt` before any travel. "Return to saved start" and "Forget saved start" buttons in the panel. It is cleared after a successful return.
-- Freeze NPCs: everyone around you is disabled during playback and enabled again afterwards (also at every zone change). The list is saved to frozen.txt in the Editor's SKSE folder; a "Restore NPCs" button appears if it is left over after a crash.
+- Freeze NPCs: everyone around you has their AI switched off during playback and on again afterwards (also at every zone change). The list is saved to frozen.txt in the Editor's SKSE folder; a "Restore NPCs" button appears if it is left over after a crash.
 - Stand-in actor: a copy of your character follows the recorded player's path (position and facing) and, experimentally, her bones, during playback.
 - Camera playback: takes over the game camera and plays the recorded camera path, with pause, time slider and speed.
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+### 0.17
+- 0.16 did not compile: this game-library version has no way to re-enable a disabled actor. Freeze now switches each NPC's AI off (combat stopped, they stand where they are) instead of disabling them, and switches it back on afterwards. They stay visible. Everything else from 0.16 is included.
 ### 0.16
 - New: NPCs around you are indexed and disabled when playback starts (and after each zone change) and enabled again before you leave the area and when playback ends, so nobody attacks you or the stand-in and nobody moves. Checkbox to turn it off. The list is also written to frozen.txt, and a "Restore NPCs" button appears if it is still there after a crash.
 - Improved: the stand-in's bones are now smoothed. The recording holds bones about 10 times a second, so 0.15 jumped from pose to pose; 0.16 blends between the poses before and after the current moment (rotation and position).

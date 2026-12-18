@@ -686,10 +686,28 @@ namespace {
         if (after) pc->yaw = wrap(pc->yaw);
     }
 
+    // The free camera may leave an input context pushed, which could explain hotkeys that stop working after playback.
+    std::vector<int> g_ctxBefore;
+    void CheckInputContexts(bool before) {   // game thread
+        auto cm = RE::ControlMap::GetSingleton(); if (!cm) return;
+        std::vector<int> now;
+        for (auto c : cm->contextPriorityStack) now.push_back((int)c);
+        std::string txt; for (int c : now) txt += std::to_string(c) + " ";
+        if (before) { g_ctxBefore = now; Log("Input contexts before playback: " + txt); return; }
+        Log("Input contexts after playback: " + txt);
+        for (int c : now) {
+            if (std::find(g_ctxBefore.begin(), g_ctxBefore.end(), c) == g_ctxBefore.end()) {
+                cm->PopInputContext((RE::UserEvents::INPUT_CONTEXT_ID)c);
+                Log(std::format("Input: removed leftover context {}", c));
+            }
+        }
+    }
+
     void BeginCamera() {
         if (g_cam.size() < 2) return;
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
         FixCameraAngles("before");
+        CheckInputContexts(true);
         InstallHook(pc->cameraStates[RE::CameraState::kFree].get());
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
         g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_travelBusy = false; g_play = true;
@@ -719,7 +737,7 @@ namespace {
         if (g_travelBusy.load()) g_cancel = true;
         if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
         Log("Camera released");
-        SKSE::GetTaskInterface()->AddTask([] { RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); });
+        SKSE::GetTaskInterface()->AddTask([] { RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); CheckInputContexts(false); });
         if (g_auto.load()) ReturnHome();
     }
     void Start() {

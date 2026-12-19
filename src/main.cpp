@@ -705,7 +705,6 @@ namespace {
         if (g_cam.size() < 2) return;
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
         FixCameraAngles("before");
-        CheckInputContexts(true);
         InstallHook(pc->cameraStates[RE::CameraState::kFree].get());
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
         g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_travelBusy = false; g_play = true;
@@ -735,7 +734,7 @@ namespace {
         if (g_travelBusy.load()) g_cancel = true;
         if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
         Log("Camera released");
-        SKSE::GetTaskInterface()->AddTask([] { RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); CheckInputContexts(false); });
+        SKSE::GetTaskInterface()->AddTask([] { RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); });
         if (g_auto.load()) ReturnHome();
     }
     void Start() {
@@ -826,7 +825,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.17 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.18 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -900,7 +899,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.17 loaded");
+    Log("Director Mode: Editor 0.18 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

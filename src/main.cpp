@@ -696,10 +696,8 @@ namespace {
         if (before) { g_ctxBefore = now; Log("Input contexts before playback: " + txt); return; }
         Log("Input contexts after playback: " + txt);
         for (int c : now) {
-            if (std::find(g_ctxBefore.begin(), g_ctxBefore.end(), c) == g_ctxBefore.end()) {
-                cm->PopInputContext((RE::UserEvents::INPUT_CONTEXT_ID)c);
-                Log(std::format("Input: removed leftover context {}", c));
-            }
+            if (std::find(g_ctxBefore.begin(), g_ctxBefore.end(), c) == g_ctxBefore.end())
+                Log(std::format("Input: context {} was added during playback and is still active", c));
         }
     }
 

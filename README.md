@@ -16,7 +16,7 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 ## Version history
 ### 0.17
 - 0.16 did not compile: this game-library version has no way to re-enable a disabled actor. Freeze now switches each NPC's AI off (combat stopped, they stand where they are) instead of disabling them, and switches it back on afterwards. They stay visible. Everything else from 0.16 is included.
-- New diagnostic: the Editor logs the game's input contexts before and after playback and removes any context the free camera left behind (a suspect for the Recorder hotkey that stopped working after playback). Look for the log lines starting "Input".
+- New diagnostic: the Editor logs the game's input contexts before and after playback and reports any context added during playback and still active (a suspect for the Recorder hotkey that stopped working after playback; this game-library version has no safe way to remove one, so it is logged only). Look for the log lines starting "Input".
 ### 0.16
 - New: NPCs around you are indexed and disabled when playback starts (and after each zone change) and enabled again before you leave the area and when playback ends, so nobody attacks you or the stand-in and nobody moves. Checkbox to turn it off. The list is also written to frozen.txt, and a "Restore NPCs" button appears if it is still there after a crash.
 - Improved: the stand-in's bones are now smoothed. The recording holds bones about 10 times a second, so 0.15 jumped from pose to pose; 0.16 blends between the poses before and after the current moment (rotation and position).

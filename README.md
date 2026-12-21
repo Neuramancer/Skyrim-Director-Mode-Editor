@@ -2,7 +2,7 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.18)
+## Existing features (as of 0.19)
 - Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
@@ -14,6 +14,9 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+### 0.19
+- NPC freeze now only touches the actors in the active (high) process list. 0.18 reported 8568 frozen actors, which cannot be right; the other lists are not trustworthy.
+
 ### 0.18
 - Fixed the crash right after pressing Play in 0.17: the input-context check read the game's control stack wrongly and was removed. The Shift+R-after-playback issue is still open.
 

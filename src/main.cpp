@@ -658,7 +658,7 @@ namespace {
         RE::Actor* standIn = nullptr;
         if (auto r = g_standIn.get()) standIn = r->As<RE::Actor>();
         std::vector<RE::ActorHandle> all;
-        for (auto* arr : { &pl->highActorHandles, &pl->middleHighActorHandles, &pl->middleLowActorHandles, &pl->lowActorHandles })
+        for (auto* arr : { &pl->highActorHandles })
             for (auto& h : *arr) all.push_back(h);
         int n = 0;
         for (auto& h : all) {
@@ -825,7 +825,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.18 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.19 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -899,7 +899,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.18 loaded");
+    Log("Director Mode: Editor 0.19 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

@@ -752,8 +752,8 @@ namespace {
         Origin here = CaptureHere();
         const bool closeBy = std::hypot(here.x - p.x, here.y - p.y) < 6000.0;   // same worldspace but far away: the recorded area is not loaded
         const bool already = here.valid && (p.interior ? (here.interior && here.cellEd == p.cellEd) : (!here.interior && here.wsEd == p.wsEd && closeBy));
-        if (g_saved.valid) { g_origin = g_saved; Note("Keeping your earlier saved starting place as home."); }
-        else { g_origin = here; if (here.valid) { g_saved = here; SaveStart(here); Log("Starting place saved to start.txt"); } }
+        if (g_saved.valid && already) { g_origin = g_saved; Note("Keeping your earlier saved starting place as home."); }
+        else { g_origin = here; if (here.valid) { g_saved = here; SaveStart(here); Log("Starting place saved to start.txt (replacing any older one)"); } }
         if (already) { Note(g_saved.valid && !(g_saved.x == here.x && g_saved.y == here.y) ? "Already in the recorded place; you will be returned to your saved start." : "Already in the recorded place."); g_traveled = g_origin.valid; BeginCamera(); return; }
         g_busy = true; g_cancel = false;
         std::thread([p] {

@@ -15,6 +15,7 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 
 ## Version history
 ### 0.19
+- Fixed: an old saved starting place (left by a crashed run) was kept as "home", so playback returned you to that old place instead of where you pressed Play. Now a saved start is only kept when you are already standing in the recorded place (a leftover from an interrupted run); otherwise your current place replaces it.
 - NPC freeze now only touches the actors in the active (high) process list. 0.18 reported 8568 frozen actors, which cannot be right; the other lists are not trustworthy.
 
 ### 0.18

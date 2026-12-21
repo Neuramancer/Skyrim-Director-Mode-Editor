@@ -102,6 +102,12 @@ namespace {
     std::map<std::uint32_t, std::vector<std::string>> g_loadSkel;   // every skeleton line, by actor id (it can come before the actor line)
     std::uint32_t g_loadPlayerId = 0;
     std::vector<ActKey>* g_loadTrack = nullptr;
+    // Every other recorded actor close to the camera: position keys (and bones for the nearest) so stand-ins can be played back.
+    struct ActorInfo { std::uint32_t id = 0; std::string bq, name, race; bool pc = false, dead = false; std::vector<std::string> worn; std::vector<ActKey> keys; };
+    std::map<std::uint32_t, ActorInfo> g_actors;       // guarded by g_mx
+    std::map<std::uint32_t, ActorInfo> g_loadActors;   // filled while a file is read
+    std::map<std::uint32_t, std::vector<std::string>> g_actorBones;   // bone names by actor id (guarded by g_mx)
+    long g_boneBudget = 0;                              // how many more bone keys may be kept in memory while loading
     struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
 
     // Where the recording happened (from the Recorder's first "place" line).
@@ -165,6 +171,27 @@ namespace {
         if (std::strncmp(line, "{\"ev\":\"actor\"", 13) == 0) {
             std::string l(line, n);
             if (JsonNum(l, "pc") != 0 && !g_loadPlayerId) g_loadPlayerId = (std::uint32_t)JsonNum(l, "id");
+            auto& ai = g_loadActors[(std::uint32_t)JsonNum(l, "id")];
+            ai.id = (std::uint32_t)JsonNum(l, "id"); ai.bq = JsonStr(l, "bq"); ai.name = JsonStr(l, "n"); ai.race = JsonStr(l, "race");
+            ai.pc = JsonNum(l, "pc") != 0; ai.dead = JsonNum(l, "dead") != 0;
+            return;
+        }
+        static const char kLook[] = "{\"ev\":\"look\"";
+        if (std::strncmp(line, kLook, sizeof(kLook) - 1) == 0) {
+            std::string l(line, n);
+            auto& ai = g_loadActors[(std::uint32_t)JsonNum(l, "id")];
+            if (!ai.worn.empty()) return;   // the first look line is the starting outfit
+            ai.id = (std::uint32_t)JsonNum(l, "id");
+            auto p = l.find("\"worn\":["); if (p == std::string::npos) return;
+            p += 8;
+            while (p < l.size() && l[p] != ']') {
+                if (l[p] == '"') {
+                    ++p; std::string q;
+                    while (p < l.size() && l[p] != '"') { if (l[p] == '\\' && p + 1 < l.size()) ++p; q += l[p++]; }
+                    ai.worn.push_back(q);
+                }
+                ++p;
+            }
             return;
         }
         if (std::strncmp(line, "{\"skeleton\":", 12) == 0) {
@@ -183,12 +210,15 @@ namespace {
             if (!names.empty()) g_loadSkel[sid] = names;
         }
     }
-    void StartTrack() { g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadSkel.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
+    void StartTrack() { g_loadActors.clear(); g_boneBudget = 20000; g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadSkel.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
     void FinishTrack() {
         g_loadTrack = nullptr;
         if (auto it = g_loadSkel.find(g_loadPlayerId ? g_loadPlayerId : 0x14u); it != g_loadSkel.end()) g_loadBones = it->second;
         std::lock_guard<std::mutex> lk(g_mx);
         g_track = std::move(g_loadTrackBuf); g_loadTrackBuf.clear(); g_trackBones = g_loadBones;
+        g_actors.clear();
+        for (auto& kv : g_loadActors) if (kv.second.pc || kv.second.keys.size() >= 2) g_actors[kv.first] = std::move(kv.second);
+        g_loadActors.clear(); g_actorBones = g_loadSkel;
     }
 
     // A sample line: {"t":N,[extra keys,]"cam":[x,y,z,qx,qy,qz,qw],...}
@@ -262,6 +292,19 @@ namespace {
                         for (std::size_t i = 0; i < s.b.size(); i++) for (int q = 0; q < 8; q++) k.b[i][q] = (float)(s.b[i][q] / SCB[q]);
                     }
                     g_loadTrack->push_back(std::move(k));
+                } else if (g_loadTrack && id != g_loadPlayerId) {
+                    const double dx = s.v[0] / SCV[0] - cam[0] / SCC[0], dy = s.v[1] / SCV[1] - cam[1] / SCC[1], dz = s.v[2] / SCV[2] - cam[2] / SCC[2];
+                    const double d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < 4000.0 * 4000.0) {
+                        ActKey k; k.t = t;
+                        for (int i = 0; i < 7; i++) k.v[i] = (float)(s.v[i] / SCV[i]);
+                        if ((fl & 1) && d2 < 1500.0 * 1500.0 && g_boneBudget > 0) {
+                            k.hasB = true; g_boneBudget--;
+                            k.b.resize(s.b.size());
+                            for (std::size_t i = 0; i < s.b.size(); i++) for (int q = 0; q < 8; q++) k.b[i][q] = (float)(s.b[i][q] / SCB[q]);
+                        }
+                        g_loadActors[id].keys.push_back(std::move(k));
+                    }
                 }
             }
         }
@@ -526,27 +569,47 @@ namespace {
     std::atomic<double> g_spawnAt{ 0 };
     std::atomic<bool> g_standBusy{ false };
     double NowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    // Other recorded actors brought back as stand-ins (game thread only).
+    struct Crowd { RE::ObjectRefHandle h; std::uint32_t id = 0; std::vector<RE::BSFixedString> keys; bool dressed = false; double born = 0; std::vector<std::string> worn; };
+    std::vector<Crowd> g_crowd;
+    std::vector<RE::ObjectRefHandle> g_hidden;   // the real actors hidden while their stand-in plays
+    std::atomic<bool> g_useCrowd{ true }, g_dress{ true };
+    std::atomic<int> g_crowdMax{ 8 };
+    bool g_playerDressed = false;
+    void SetHidden(RE::TESObjectREFR* r, bool hide) {
+        if (!r) return;
+        if (auto* n3 = r->Get3D()) { if (hide) n3->flags.set(RE::NiAVObject::Flag::kHidden); else n3->flags.reset(RE::NiAVObject::Flag::kHidden); }
+    }
+    void UnhideReal() {
+        for (auto& h : g_hidden) if (auto r = h.get()) SetHidden(r.get(), false);
+        if (!g_hidden.empty()) Log(std::format("Real actors shown again: {}", g_hidden.size()));
+        g_hidden.clear();
+    }
     // Removing a copy that has only just been created crashed the game (its movement controller did not exist yet).
-    // So: forget the handle now, wait until the copy is at least 4 s old with its 3D loaded, disable it, then mark it for delete 2 s later.
+    // So: forget the handles now, wait until the copies are at least 4 s old with their 3D loaded, disable them, then mark them for delete 2 s later.
     void RemoveStandIn() {
-        auto h = g_standIn; g_standIn.reset();
-        if (!h.get()) return;
+        std::vector<RE::ObjectRefHandle> hs;
+        if (g_standIn.get()) hs.push_back(g_standIn);
+        g_standIn.reset();
+        for (auto& c : g_crowd) if (c.h.get()) hs.push_back(c.h);
+        g_crowd.clear();
+        UnhideReal();
+        if (hs.empty()) return;
         const double born = g_spawnAt.load();
         g_standBusy = true;
-        std::thread([h, born] {
+        std::thread([hs, born] {
             while (NowSec() - born < 4.0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
             for (int i = 0; i < 40; i++) {
-                if (OnGame([h] { auto r = h.get(); if (!r) return true; auto a = r->As<RE::Actor>(); return a ? a->Is3DLoaded() : true; })) break;
+                if (OnGame([hs] { for (auto& h : hs) { auto r = h.get(); if (!r) continue; auto a = r->As<RE::Actor>(); if (a && !a->Is3DLoaded()) return false; } return true; })) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
-            OnGame([h] { if (auto r = h.get()) r->Disable(); return true; });
+            OnGame([hs] { for (auto& h : hs) if (auto r = h.get()) r->Disable(); return true; });
             std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            OnGame([h] { if (auto r = h.get()) { r->SetDelete(true); Log("Stand-in removed"); } return true; });
+            OnGame([hs] { for (auto& h : hs) if (auto r = h.get()) r->SetDelete(true); Log(std::format("Stand-ins removed: {}", hs.size())); return true; });
             g_standBusy = false;
         }).detach();
     }
-    void SpawnStandIn() {    // game thread
-        RemoveStandIn();
+    void SpawnPlayerClone() {    // game thread
         if (!g_useStandIn.load()) return;
         { std::lock_guard<std::mutex> lk(g_mx); if (g_track.empty()) { Log("No player track in this recording: no stand-in"); return; } }
         auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
@@ -555,18 +618,25 @@ namespace {
         if (!ref) { Log("Stand-in: the game would not create the copy"); return; }
         g_standIn = ref->GetHandle(); g_spawnAt = NowSec();
         if (auto a = ref->As<RE::Actor>()) a->EnableAI(false);   // stops it walking off or reacting; it is not hidden
-        g_boneKeys.clear(); g_boneLogged = false;
+        g_boneKeys.clear(); g_boneLogged = false; g_playerDressed = false;
         { std::lock_guard<std::mutex> lk(g_mx); for (auto& nm : g_trackBones) g_boneKeys.emplace_back(nm.c_str()); }
         Log("Stand-in spawned");
     }
-    bool SampleTrack(double sec, float v[7], std::vector<std::array<float, 8>>& bones) {
-        std::lock_guard<std::mutex> lk(g_mx);
-        if (g_track.empty() || g_cam.empty()) return false;
+    void SpawnCrowd();
+    void SpawnStandIn() {    // game thread: Trixy's copy plus the other recorded actors
+        RemoveStandIn();
+        SpawnPlayerClone();
+        SpawnCrowd();
+        g_spawnAt = NowSec();
+    }
+    // The caller holds g_mx.
+    bool SampleKeys(const std::vector<ActKey>& tr, double sec, float v[7], std::vector<std::array<float, 8>>& bones) {
+        if (tr.empty() || g_cam.empty()) return false;
         const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
-        auto it = std::upper_bound(g_track.begin(), g_track.end(), t, [](std::int64_t x, const ActKey& k) { return x < k.t; });
-        const std::size_t ia = it == g_track.begin() ? 0 : (std::size_t)(it - g_track.begin()) - 1;
-        const ActKey& a = g_track[ia];
-        if (it != g_track.end() && it != g_track.begin() && it->t - a.t <= 1500 && it->t > a.t) {
+        auto it = std::upper_bound(tr.begin(), tr.end(), t, [](std::int64_t x, const ActKey& k) { return x < k.t; });
+        const std::size_t ia = it == tr.begin() ? 0 : (std::size_t)(it - tr.begin()) - 1;
+        const ActKey& a = tr[ia];
+        if (it != tr.end() && it != tr.begin() && it->t - a.t <= 1500 && it->t > a.t) {
             const ActKey& b = *it; const float u = float(t - a.t) / float(b.t - a.t);
             for (int i = 0; i < 3; i++) v[i] = a.v[i] + (b.v[i] - a.v[i]) * u;
             v[3] = a.v[3]; v[4] = a.v[4]; v[6] = a.v[6];
@@ -577,12 +647,12 @@ namespace {
         } else for (int i = 0; i < 7; i++) v[i] = a.v[i];
         bones.clear();
         std::size_t pj = (std::size_t)-1, nj = (std::size_t)-1;
-        for (std::size_t j = ia + 1, n = 0; j > 0 && n < 30; --j, ++n) if (g_track[j - 1].hasB) { pj = j - 1; break; }
+        for (std::size_t j = ia + 1, n = 0; j > 0 && n < 30; --j, ++n) if (tr[j - 1].hasB) { pj = j - 1; break; }
         if (pj == (std::size_t)-1) return true;
-        bones = g_track[pj].b;
-        for (std::size_t j = pj + 1; j < g_track.size() && j < pj + 30; ++j) if (g_track[j].hasB) { nj = j; break; }
+        bones = tr[pj].b;
+        for (std::size_t j = pj + 1; j < tr.size() && j < pj + 30; ++j) if (tr[j].hasB) { nj = j; break; }
         if (nj != (std::size_t)-1) {
-            const ActKey& A = g_track[pj]; const ActKey& B = g_track[nj];
+            const ActKey& A = tr[pj]; const ActKey& B = tr[nj];
             if (B.t - A.t <= 1500 && B.t > A.t && t >= A.t && A.b.size() == B.b.size()) {
                 const float u = std::min(1.f, float(t - A.t) / float(B.t - A.t));
                 for (std::size_t i = 0; i < bones.size(); i++) {
@@ -599,6 +669,11 @@ namespace {
         }
         return true;
     }
+    bool SampleTrack(double sec, float v[7], std::vector<std::array<float, 8>>& bones) {
+        std::lock_guard<std::mutex> lk(g_mx);
+        return SampleKeys(g_track, sec, v, bones);
+    }
+    int DressActor(RE::Actor* a, const std::vector<std::string>& worn);
     void UpdateStandIn(double sec) {   // game thread, inside Tick
         auto ref = g_standIn.get(); if (!ref) return;
         auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) return;
@@ -606,6 +681,14 @@ namespace {
         if (!SampleTrack(sec, v, bones)) return;
         a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] }, true);
         a->SetRotationZ(v[5]);
+        if (!g_playerDressed && NowSec() - g_spawnAt.load() > 1.5) {
+            g_playerDressed = true;
+            if (g_dress.load()) {
+                std::vector<std::string> worn;
+                { std::lock_guard<std::mutex> lk(g_mx); for (auto& kv : g_actors) if (kv.second.pc) { worn = kv.second.worn; break; } }
+                Log(std::format("Stand-in: dressed with {} recorded items", DressActor(a, worn)));
+            }
+        }
         if (g_poseBones.load() && !bones.empty()) {
             if (auto* root = a->Get3D()) {
                 std::size_t found = 0;
@@ -622,6 +705,104 @@ namespace {
                 RE::NiUpdateData ud{}; root->Update(ud);
                 if (!g_boneLogged) { g_boneLogged = true; Log(std::format("Stand-in bones: {} of {} found on the copy", found, n)); }
             }
+        }
+    }
+
+    RE::TESForm* FormFromQ(const std::string& q) {
+        const auto bar = q.find('|'); if (bar == std::string::npos || bar == 0) return nullptr;
+        const auto local = (RE::FormID)std::strtoul(q.c_str() + bar + 1, nullptr, 16);
+        auto dh = RE::TESDataHandler::GetSingleton(); if (!dh) return nullptr;
+        return dh->LookupForm(local, std::string_view(q.data(), bar));
+    }
+    int DressActor(RE::Actor* a, const std::vector<std::string>& worn) {
+        auto em = RE::ActorEquipManager::GetSingleton(); if (!em || !a) return 0;
+        int n = 0;
+        for (auto& q : worn) {
+            auto* f = FormFromQ(q); auto* bo = f ? f->As<RE::TESBoundObject>() : nullptr;
+            if (!bo) continue;
+            a->AddObjectToContainer(bo, nullptr, 1, nullptr);
+            em->EquipObject(a, bo, nullptr, 1, nullptr, false, true, false, true);
+            n++;
+        }
+        return n;
+    }
+    void SpawnCrowd() {   // game thread
+        g_crowd.clear();
+        if (!g_useCrowd.load()) return;
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
+        const double sec = g_pos.load();
+        float cc[7]; if (!Sample(sec, cc)) return;
+        struct Cand { std::uint32_t id; double d; };
+        std::vector<Cand> cands;
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            if (g_cam.empty()) return;
+            const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
+            for (auto& kv : g_actors) {
+                const ActorInfo& ai = kv.second;
+                if (ai.pc || ai.dead || ai.bq.size() < 3 || ai.keys.size() < 2) continue;
+                auto it = std::lower_bound(ai.keys.begin(), ai.keys.end(), t, [](const ActKey& k, std::int64_t x) { return k.t < x; });
+                const bool nearT = (it != ai.keys.end() && it->t - t < 3000) || (it != ai.keys.begin() && t - (it - 1)->t < 3000);
+                if (!nearT) continue;
+                const ActKey& k = (it == ai.keys.end()) ? ai.keys.back() : *it;
+                const double dx = k.v[0] - cc[0], dy = k.v[1] - cc[1], dz = k.v[2] - cc[2];
+                const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (d < 3500.0) cands.push_back({ kv.first, d });
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.d < b.d; });
+        if ((int)cands.size() > g_crowdMax.load()) cands.resize(g_crowdMax.load());
+        int made = 0, hid = 0;
+        for (auto& c : cands) {
+            std::string bq; std::vector<std::string> worn, bones;
+            {
+                std::lock_guard<std::mutex> lk(g_mx);
+                auto& ai = g_actors[c.id]; bq = ai.bq; worn = ai.worn;
+                if (auto it = g_actorBones.find(c.id); it != g_actorBones.end()) bones = it->second;
+            }
+            auto* f = FormFromQ(bq); auto* npc = f ? f->As<RE::TESNPC>() : nullptr;
+            if (!npc) { Log("Crowd: base form not found for " + bq); continue; }
+            auto ref = pc->PlaceObjectAtMe(npc, false);
+            if (!ref) continue;
+            if (auto a = ref->As<RE::Actor>()) a->EnableAI(false);
+            Crowd cr; cr.h = ref->GetHandle(); cr.id = c.id; cr.born = NowSec(); cr.worn = worn;
+            for (auto& nm : bones) cr.keys.emplace_back(nm.c_str());
+            g_crowd.push_back(std::move(cr)); made++;
+            if (auto* real = RE::TESForm::LookupByID<RE::Actor>(c.id)) if (real != pc) { SetHidden(real, true); g_hidden.push_back(real->GetHandle()); hid++; }
+        }
+        Log(std::format("Crowd: {} stand-ins spawned for other recorded actors, {} real actors hidden", made, hid));
+    }
+    void PoseBones(RE::Actor* a, const std::vector<RE::BSFixedString>& keys, const std::vector<std::array<float, 8>>& bones) {
+        auto* root = a->Get3D(); if (!root || bones.empty()) return;
+        const std::size_t n = std::min(bones.size(), keys.size());
+        for (std::size_t i = 0; i < n; i++) {
+            if (auto* nd = root->GetObjectByName(keys[i])) {
+                const auto& b = bones[i];
+                nd->local.rotate = FromQuat(b[0], b[1], b[2], b[3]);
+                nd->local.translate = { b[4], b[5], b[6] };
+                nd->local.scale = b[7];
+            }
+        }
+        RE::NiUpdateData ud{}; root->Update(ud);
+    }
+    long g_crowdTick = 0;
+    void UpdateCrowd(double sec) {   // game thread, inside Tick
+        if (g_crowd.empty()) return;
+        ++g_crowdTick;
+        if (g_crowdTick % 90 == 0) for (auto& h : g_hidden) if (auto r = h.get()) SetHidden(r.get(), true);
+        for (auto& c : g_crowd) {
+            auto ref = c.h.get(); if (!ref) continue;
+            auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) continue;
+            if (!c.dressed && NowSec() - c.born > 1.5) {
+                c.dressed = true;
+                if (g_dress.load()) { const int n = DressActor(a, c.worn); Log(std::format("Crowd: dressed actor {:X} with {} items", c.id, n)); }
+            }
+            float v[7]; std::vector<std::array<float, 8>> bones; bool ok;
+            { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); ok = it != g_actors.end() && SampleKeys(it->second.keys, sec, v, bones); }
+            if (!ok) continue;
+            a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] }, true);
+            a->SetRotationZ(v[5]);
+            if (g_poseBones.load()) PoseBones(a, c.keys, bones);
         }
     }
 
@@ -651,6 +832,7 @@ namespace {
         std::error_code ec; fs::remove(FrozenFile(), ec);
         Log(std::format("NPCs restored from frozen.txt: {}", n));
     }
+    bool IsCrowd(RE::TESObjectREFR* r) { for (auto& c : g_crowd) if (c.h.get().get() == r) return true; return false; }
     void FreezeNpcs() {    // game thread
         if (!g_freezeNpcs.load()) return;
         auto pl = RE::ProcessLists::GetSingleton(); auto pc = RE::PlayerCharacter::GetSingleton();
@@ -663,7 +845,7 @@ namespace {
         int n = 0;
         for (auto& h : all) {
             auto a = h.get(); if (!a) continue;
-            if (a.get() == pc || a.get() == standIn || a->IsDead() || !a->IsAIEnabled()) continue;
+            if (a.get() == pc || a.get() == standIn || IsCrowd(a.get()) || a->IsDead() || !a->IsAIEnabled()) continue;
             a->StopCombat();
             a->EnableAI(false);
             g_frozen.push_back(h); n++;
@@ -810,7 +992,7 @@ namespace {
                 root->local.rotate = FromQuat(c[3], c[4], c[5], c[6]);
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
-            if (!g_travelBusy.load()) UpdateStandIn(g_pos.load());
+            if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); }
             ++g_ticks;
             if (now - g_lastDiag > 2.0) {
                 g_lastDiag = now;
@@ -825,7 +1007,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.19 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.20 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -868,6 +1050,10 @@ namespace {
                 Text("Some NPCs may still be frozen from an earlier run (frozen.txt exists).");
                 if (Button("Restore NPCs")) { SKSE::GetTaskInterface()->AddTask([] { RestoreNpcs(); RestoreNpcsFromFile(); }); }
             }
+            bool uc = g_useCrowd.load(); if (Checkbox("Other actors: bring back stand-ins for the recorded NPCs near the action (real ones are hidden meanwhile)", &uc)) g_useCrowd = uc;
+            bool dr = g_dress.load(); if (Checkbox("Dress the stand-ins from the recorded gear", &dr)) g_dress = dr;
+            int cm = g_crowdMax.load(); if (SliderInt("Most other stand-ins at once", &cm, 0, 16)) g_crowdMax = cm;
+            { std::lock_guard<std::mutex> lk(g_mx); int na = 0; for (auto& kv : g_actors) if (!kv.second.pc) na++; Text("Other recorded actors with tracks: %d", na); }
             bool pb = g_poseBones.load(); if (Checkbox("Move the stand-in's bones from the recording (experimental)", &pb)) g_poseBones = pb;
             { std::lock_guard<std::mutex> lk(g_mx); Text("Player track in this recording: %d samples, %d bones", (int)g_track.size(), (int)g_trackBones.size()); }
             if (g_saved.valid) {
@@ -899,7 +1085,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.19 loaded");
+    Log("Director Mode: Editor 0.20 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

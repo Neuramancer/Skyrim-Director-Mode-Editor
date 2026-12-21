@@ -2,7 +2,8 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.19)
+## Existing features (as of 0.20)
+- Other recorded actors as stand-ins, dressed from recorded gear (0.20).
 - Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
 - Recordings can sit in sub-folders (Recorder build 19 makes one folder per recording); a folder drop-down at the top picks which folder is listed, newest first, with parts in natural order (part2 before part10).
@@ -14,6 +15,14 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+### 0.20
+- New: other recorded actors come back. At Play and after each zone change the Editor spawns stand-in copies (made from each actor's recorded base form) for up to 8 (slider 0-16) recorded actors that are near the camera at that moment, closest first. Each follows its recorded position and, for actors that were close to the camera, its recorded bones. Creatures use their own recorded skeleton.
+- New: stand-ins are dressed from the Recorder's `look` events (what the actor was wearing at the start), Trixy's copy included. Checkbox "Dress the stand-ins from the recorded gear".
+- New: the real actors that have a stand-in are hidden during playback and shown again afterwards (also at every zone change and on Stop).
+- New: the loader keeps position tracks for all actors within about 55 m of the camera, and bone tracks for those within about 21 m (up to 20000 bone keys), so loading a long file uses more memory than before.
+- OBody: a separate config (v3) adds "Trixy" to CBBE Curvy so OBody gives her stand-in that body.
+- Not done yet: lip/face playback, continuous playback across parts, markers.
+
 ### 0.19
 - Fixed: an old saved starting place (left by a crashed run) was kept as "home", so playback returned you to that old place instead of where you pressed Play. Now a saved start is only kept when you are already standing in the recorded place (a leftover from an interrupted run); otherwise your current place replaces it.
 - NPC freeze now only touches the actors in the active (high) process list. 0.18 reported 8568 frozen actors, which cannot be right; the other lists are not trustworthy.

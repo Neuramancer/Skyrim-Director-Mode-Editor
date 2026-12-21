@@ -88,3 +88,4 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - New: separate project, `.dmz` reader (port of the viewer's format), camera playback test.
 - Not yet: cuts, camera rigs and adjustments from the viewer, actor and bone playback.
 - Untested: written without being compiled; camera takeover may need fixes.
+

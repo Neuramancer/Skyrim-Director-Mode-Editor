@@ -917,3 +917,5 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     });
     return true;
 }
+
+// build trigger

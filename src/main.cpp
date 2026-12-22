@@ -773,7 +773,7 @@ namespace {
         // Trixy's own copies: any other actor that uses the player's base form with AI switched off
         if (auto pl = RE::ProcessLists::GetSingleton()) {
             auto* pb = pc->GetActorBase();
-            std::vector<RE::ActorHandle> hs = pl->highActorHandles;
+            std::vector<RE::ActorHandle> hs(pl->highActorHandles.begin(), pl->highActorHandles.end());
             for (auto& h : hs) {
                 auto a = h.get(); if (!a || a.get() == pc || !pb) continue;
                 if (a->GetActorBase() == pb && !a->IsAIEnabled() && (a->GetFormID() >> 24) == 0xFF) { a->Disable(); a->SetDelete(true); n++; }

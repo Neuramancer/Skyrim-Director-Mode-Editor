@@ -2,7 +2,9 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.20)
+## Existing features (as of 0.21)
+- Leftover cleanup (0.21): every stand-in is listed in `standins.txt`; copies left by a crash, quit or autosave are deleted when a save loads and at the next playback. Extra copies of the player base with AI off are swept too.
+- Recorded actors whose own form is not in this save (temporary forms, e.g. spawned draugr) are replaced by a plain NPC of the same race and sex (0.21).
 - Other recorded actors as stand-ins, dressed from recorded gear (0.20).
 - Section "Director Mode: Editor" > "Playback" in the SKSE Menu Framework window.
 - Lists and loads `.dmz` recordings (DMZ1 from the Viewer, DMZ2 from Recorder build 19) and plain `.jsonl` recordings (read as a stream; only the camera is kept).
@@ -15,6 +17,11 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.21
+- New: stand-in registry and leftover cleanup (see above).
+- New: fallback NPC for recorded actors that do not exist in the save.
+- New: log lines "Crowd: N recorded actors, M within range" and "Stand-in pose check" for troubleshooting zone changes.
 ### 0.20
 - New: other recorded actors come back. At Play and after each zone change the Editor spawns stand-in copies (made from each actor's recorded base form) for up to 8 (slider 0-16) recorded actors that are near the camera at that moment, closest first. Each follows its recorded position and, for actors that were close to the camera, its recorded bones. Creatures use their own recorded skeleton.
 - New: stand-ins are dressed from the Recorder's `look` events (what the actor was wearing at the start), Trixy's copy included. Checkbox "Dress the stand-ins from the recorded gear".

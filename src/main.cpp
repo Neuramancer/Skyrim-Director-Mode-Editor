@@ -103,7 +103,7 @@ namespace {
     std::uint32_t g_loadPlayerId = 0;
     std::vector<ActKey>* g_loadTrack = nullptr;
     // Every other recorded actor close to the camera: position keys (and bones for the nearest) so stand-ins can be played back.
-    struct ActorInfo { std::uint32_t id = 0; std::string bq, name, race; bool pc = false, dead = false; std::vector<std::string> worn; std::vector<ActKey> keys; };
+    struct ActorInfo { std::uint32_t id = 0; std::string bq, name, race; bool pc = false, dead = false; int sex = -1; std::vector<std::string> worn; std::vector<ActKey> keys; };
     std::map<std::uint32_t, ActorInfo> g_actors;       // guarded by g_mx
     std::map<std::uint32_t, ActorInfo> g_loadActors;   // filled while a file is read
     std::map<std::uint32_t, std::vector<std::string>> g_actorBones;   // bone names by actor id (guarded by g_mx)
@@ -180,6 +180,7 @@ namespace {
         if (std::strncmp(line, kLook, sizeof(kLook) - 1) == 0) {
             std::string l(line, n);
             auto& ai = g_loadActors[(std::uint32_t)JsonNum(l, "id")];
+            if (ai.sex < 0) ai.sex = (int)JsonNum(l, "sex");
             if (!ai.worn.empty()) return;   // the first look line is the starting outfit
             ai.id = (std::uint32_t)JsonNum(l, "id");
             auto p = l.find("\"worn\":["); if (p == std::string::npos) return;
@@ -587,6 +588,9 @@ namespace {
     }
     // Removing a copy that has only just been created crashed the game (its movement controller did not exist yet).
     // So: forget the handles now, wait until the copies are at least 4 s old with their 3D loaded, disable them, then mark them for delete 2 s later.
+    void RegisterSpawn(RE::TESObjectREFR* r);
+    void ClearRegistryIfIdle();
+    int CleanupLeftovers(const char* why);
     void RemoveStandIn() {
         std::vector<RE::ObjectRefHandle> hs;
         if (g_standIn.get()) hs.push_back(g_standIn);
@@ -605,7 +609,7 @@ namespace {
             }
             OnGame([hs] { for (auto& h : hs) if (auto r = h.get()) r->Disable(); return true; });
             std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            OnGame([hs] { for (auto& h : hs) if (auto r = h.get()) r->SetDelete(true); Log(std::format("Stand-ins removed: {}", hs.size())); return true; });
+            OnGame([hs] { for (auto& h : hs) if (auto r = h.get()) r->SetDelete(true); Log(std::format("Stand-ins removed: {}", hs.size())); ClearRegistryIfIdle(); return true; });
             g_standBusy = false;
         }).detach();
     }
@@ -616,6 +620,7 @@ namespace {
         auto base = pc->GetActorBase(); if (!base) return;
         auto ref = pc->PlaceObjectAtMe(base, false);
         if (!ref) { Log("Stand-in: the game would not create the copy"); return; }
+        RegisterSpawn(ref.get());
         g_standIn = ref->GetHandle(); g_spawnAt = NowSec();
         if (auto a = ref->As<RE::Actor>()) a->EnableAI(false);   // stops it walking off or reacting; it is not hidden
         g_boneKeys.clear(); g_boneLogged = false; g_playerDressed = false;
@@ -689,6 +694,7 @@ namespace {
                 Log(std::format("Stand-in: dressed with {} recorded items", DressActor(a, worn)));
             }
         }
+        { static double lastDiag = 0; if (NowSec() - g_spawnAt.load() > 3.0 && NowSec() - lastDiag > 20.0) { lastDiag = NowSec(); Log(std::format("Stand-in pose check at {:.1f}s: {} recorded bones, {} bone names, pose on: {}", sec, bones.size(), g_boneKeys.size(), g_poseBones.load() ? 1 : 0)); } }
         if (g_poseBones.load() && !bones.empty()) {
             if (auto* root = a->Get3D()) {
                 std::size_t found = 0;
@@ -726,6 +732,79 @@ namespace {
         }
         return n;
     }
+
+    // ---- stand-in registry: every copy we create is written to standins.txt so that a crash, a quit or a save loaded mid-playback cannot leave copies behind
+    fs::path StandFile() { return EdDir() / "standins.txt"; }
+    std::mutex g_regMx;
+    void RegisterSpawn(RE::TESObjectREFR* r) {
+        if (!r) return;
+        auto a = r->As<RE::Actor>(); auto* b = a ? a->GetActorBase() : nullptr;
+        std::lock_guard<std::mutex> lk(g_regMx);
+        std::ofstream f(StandFile(), std::ios::app);
+        f << std::hex << r->GetFormID() << " " << (b ? b->GetFormID() : 0u) << "\n";
+    }
+    void ClearRegistryIfIdle() {   // game thread
+        if (g_standIn.get() || !g_crowd.empty()) return;
+        std::lock_guard<std::mutex> lk(g_regMx);
+        std::error_code ec; fs::remove(StandFile(), ec);
+    }
+    // Delete copies that an earlier run left behind (game thread). Only touches actors whose id, base and "AI off" state all match.
+    int CleanupLeftovers(const char* why) {
+        int n = 0; auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return 0;
+        std::vector<std::pair<RE::FormID, RE::FormID>> ids;
+        {
+            std::lock_guard<std::mutex> lk(g_regMx);
+            std::ifstream f(StandFile());
+            std::string ln;
+            while (std::getline(f, ln)) {
+                char* e = nullptr; const auto id = (RE::FormID)std::strtoul(ln.c_str(), &e, 16);
+                const auto base = (RE::FormID)std::strtoul(e ? e : "", nullptr, 16);
+                if (id) ids.emplace_back(id, base);
+            }
+        }
+        for (auto& pr : ids) {
+            if ((pr.first >> 24) != 0xFF) continue;
+            auto* a = RE::TESForm::LookupByID<RE::Actor>(pr.first);
+            if (!a || a == pc || a->IsPlayerRef()) continue;
+            auto* b = a->GetActorBase(); if (!b || b->GetFormID() != pr.second) continue;
+            if (a->IsAIEnabled()) continue;
+            a->Disable(); a->SetDelete(true); n++;
+        }
+        // Trixy's own copies: any other actor that uses the player's base form with AI switched off
+        if (auto pl = RE::ProcessLists::GetSingleton()) {
+            auto* pb = pc->GetActorBase();
+            std::vector<RE::ActorHandle> hs = pl->highActorHandles;
+            for (auto& h : hs) {
+                auto a = h.get(); if (!a || a.get() == pc || !pb) continue;
+                if (a->GetActorBase() == pb && !a->IsAIEnabled() && (a->GetFormID() >> 24) == 0xFF) { a->Disable(); a->SetDelete(true); n++; }
+            }
+        }
+        if (!ids.empty() || n) Log(std::format("Cleanup ({}): {} leftover stand-ins removed", why, n));
+        std::lock_guard<std::mutex> lk(g_regMx);
+        std::error_code ec; if (!g_standIn.get() && g_crowd.empty()) fs::remove(StandFile(), ec);
+        return n;
+    }
+    // A recorded actor whose own base form does not exist in this save (temporary "FF" forms): borrow a plain NPC of the same race and sex.
+    RE::TESNPC* FallbackNpc(const std::string& raceName, int sex) {
+        static std::map<std::string, RE::TESNPC*> cache;
+        const std::string key = raceName + "/" + std::to_string(sex);
+        if (auto it = cache.find(key); it != cache.end()) return it->second;
+        RE::TESNPC* best = nullptr; int bestScore = -1;
+        auto dh = RE::TESDataHandler::GetSingleton();
+        if (dh && !raceName.empty()) {
+            for (auto* n : dh->GetFormArray<RE::TESNPC>()) {
+                if (!n || n->IsPlayerRef()) continue;
+                auto* r = n->GetRace(); if (!r || !r->GetName() || raceName != r->GetName()) continue;
+                int sc = 1;
+                if (sex >= 0 && (n->GetSex() == RE::SEX::kFemale ? 1 : 0) == sex) sc += 4;
+                if (!n->IsUnique()) sc += 2;
+                if (!n->IsEssential()) sc += 1;
+                if (sc > bestScore) { bestScore = sc; best = n; }
+            }
+        }
+        cache[key] = best;
+        return best;
+    }
     void SpawnCrowd() {   // game thread
         g_crowd.clear();
         if (!g_useCrowd.load()) return;
@@ -750,20 +829,26 @@ namespace {
                 if (d < 3500.0) cands.push_back({ kv.first, d });
             }
         }
+        { std::lock_guard<std::mutex> lk(g_mx); Log(std::format("Crowd: {} recorded actors, {} within range of the camera now", g_actors.size(), cands.size())); }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.d < b.d; });
         if ((int)cands.size() > g_crowdMax.load()) cands.resize(g_crowdMax.load());
         int made = 0, hid = 0;
         for (auto& c : cands) {
-            std::string bq; std::vector<std::string> worn, bones;
+            std::string bq, race; int sex = -1; std::vector<std::string> worn, bones;
             {
                 std::lock_guard<std::mutex> lk(g_mx);
-                auto& ai = g_actors[c.id]; bq = ai.bq; worn = ai.worn;
+                auto& ai = g_actors[c.id]; bq = ai.bq; worn = ai.worn; race = ai.race; sex = ai.sex;
                 if (auto it = g_actorBones.find(c.id); it != g_actorBones.end()) bones = it->second;
             }
             auto* f = FormFromQ(bq); auto* npc = f ? f->As<RE::TESNPC>() : nullptr;
-            if (!npc) { Log("Crowd: base form not found for " + bq); continue; }
+            if (!npc) {
+                npc = FallbackNpc(race, sex);
+                if (!npc) { Log("Crowd: base form not found for " + bq + " and no " + race + " NPC to borrow"); continue; }
+                Log(std::format("Crowd: {} is not in this save, using a stand-in {} ({:X})", bq, race, npc->GetFormID()));
+            }
             auto ref = pc->PlaceObjectAtMe(npc, false);
             if (!ref) continue;
+            RegisterSpawn(ref.get());
             if (auto a = ref->As<RE::Actor>()) a->EnableAI(false);
             Crowd cr; cr.h = ref->GetHandle(); cr.id = c.id; cr.born = NowSec(); cr.worn = worn;
             for (auto& nm : bones) cr.keys.emplace_back(nm.c_str());
@@ -890,6 +975,7 @@ namespace {
         InstallHook(pc->cameraStates[RE::CameraState::kFree].get());
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
         g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_travelBusy = false; g_play = true;
+        if (!g_standBusy.load()) CleanupLeftovers("playback start");
         SpawnStandIn();
         FreezeNpcs();
         Log("Camera takeover started");
@@ -1007,7 +1093,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.20 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.21 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1085,13 +1171,19 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.20 loaded");
+    Log("Director Mode: Editor 0.21 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
             Log("WARNING: the old DirectorEditor.dll is still installed next to DirectorMode_Editor.dll: delete DirectorEditor.dll");
     }
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
+        if (msg->type == SKSE::MessagingInterface::kPostLoadGame || msg->type == SKSE::MessagingInterface::kNewGame) {
+            std::thread([] {   // wait for the world to settle, then remove copies a save may have kept
+                std::this_thread::sleep_for(std::chrono::seconds(4));
+                OnGame([] { CleanupLeftovers("save loaded"); return true; });
+            }).detach();
+        }
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             Rescan();
             LoadStart();

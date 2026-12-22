@@ -14,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <cctype>
 #include <string>
 #include <thread>
@@ -103,11 +104,12 @@ namespace {
     std::uint32_t g_loadPlayerId = 0;
     std::vector<ActKey>* g_loadTrack = nullptr;
     // Every other recorded actor close to the camera: position keys (and bones for the nearest) so stand-ins can be played back.
-    struct ActorInfo { std::uint32_t id = 0; std::string bq, name, race; bool pc = false, dead = false; int sex = -1; std::vector<std::string> worn; std::vector<ActKey> keys; };
+    struct ActorInfo { std::uint32_t id = 0; std::string bq, name, race; bool pc = false, dead = false; int sex = -1; std::vector<std::string> worn; std::int64_t lastBoneT = -100000; struct Look { std::int64_t t = 0; std::vector<std::string> worn; }; std::vector<Look> looks; std::vector<ActKey> keys; };
     std::map<std::uint32_t, ActorInfo> g_actors;       // guarded by g_mx
     std::map<std::uint32_t, ActorInfo> g_loadActors;   // filled while a file is read
     std::map<std::uint32_t, std::vector<std::string>> g_actorBones;   // bone names by actor id (guarded by g_mx)
-    long g_boneBudget = 0;                              // how many more bone keys may be kept in memory while loading
+    long g_boneBudget = 0; std::map<long, int> g_winCount;   // bone keys kept per 10-second window while loading
+                                  // how many more bone keys may be kept in memory while loading
     struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
 
     // Where the recording happened (from the Recorder's first "place" line).
@@ -181,18 +183,20 @@ namespace {
             std::string l(line, n);
             auto& ai = g_loadActors[(std::uint32_t)JsonNum(l, "id")];
             if (ai.sex < 0) ai.sex = (int)JsonNum(l, "sex");
-            if (!ai.worn.empty()) return;   // the first look line is the starting outfit
             ai.id = (std::uint32_t)JsonNum(l, "id");
             auto p = l.find("\"worn\":["); if (p == std::string::npos) return;
             p += 8;
+            ActorInfo::Look lk; lk.t = (std::int64_t)JsonNum(l, "t");
             while (p < l.size() && l[p] != ']') {
                 if (l[p] == '"') {
                     ++p; std::string q;
                     while (p < l.size() && l[p] != '"') { if (l[p] == '\\' && p + 1 < l.size()) ++p; q += l[p++]; }
-                    ai.worn.push_back(q);
+                    lk.worn.push_back(q);
                 }
                 ++p;
             }
+            if (ai.looks.empty()) ai.worn = lk.worn;   // the first look line is the starting outfit
+            if (ai.looks.size() < 400) ai.looks.push_back(std::move(lk));
             return;
         }
         if (std::strncmp(line, "{\"skeleton\":", 12) == 0) {
@@ -211,7 +215,7 @@ namespace {
             if (!names.empty()) g_loadSkel[sid] = names;
         }
     }
-    void StartTrack() { g_loadActors.clear(); g_boneBudget = 20000; g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadSkel.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
+    void StartTrack() { g_loadActors.clear(); g_winCount.clear(); g_boneBudget = 40000; g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadSkel.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
     void FinishTrack() {
         g_loadTrack = nullptr;
         if (auto it = g_loadSkel.find(g_loadPlayerId ? g_loadPlayerId : 0x14u); it != g_loadSkel.end()) g_loadBones = it->second;
@@ -299,8 +303,11 @@ namespace {
                     if (d2 < 4000.0 * 4000.0) {
                         ActKey k; k.t = t;
                         for (int i = 0; i < 7; i++) k.v[i] = (float)(s.v[i] / SCV[i]);
-                        if ((fl & 1) && d2 < 1500.0 * 1500.0 && g_boneBudget > 0) {
-                            k.hasB = true; g_boneBudget--;
+                        auto& ai2 = g_loadActors[id];
+                        const long win = (long)(t / 10000);
+                        if ((fl & 1) && d2 < 1800.0 * 1800.0 && g_boneBudget > 0 && g_winCount[win] < 1300 && t - ai2.lastBoneT >= 240) {
+                            ai2.lastBoneT = t;
+                            k.hasB = true; g_boneBudget--; g_winCount[win]++;
                             k.b.resize(s.b.size());
                             for (std::size_t i = 0; i < s.b.size(); i++) for (int q = 0; q < 8; q++) k.b[i][q] = (float)(s.b[i][q] / SCB[q]);
                         }
@@ -571,11 +578,17 @@ namespace {
     std::atomic<bool> g_standBusy{ false };
     double NowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     // Other recorded actors brought back as stand-ins (game thread only).
-    struct Crowd { RE::ObjectRefHandle h; std::uint32_t id = 0; std::vector<RE::BSFixedString> keys; bool dressed = false; double born = 0; std::vector<std::string> worn; };
+    struct OutfitState { int idx = -2; std::set<std::string> eq, added; };
+    struct Crowd { RE::ObjectRefHandle h, real; std::uint32_t id = 0; std::vector<RE::BSFixedString> keys; double born = 0; OutfitState out; };
+    struct Dying { RE::ObjectRefHandle h; double at = 0; };
+    std::vector<Dying> g_dying;
+    std::map<std::uint32_t, double> g_retired;   // id -> when its stand-in was retired (no instant respawn)
+    OutfitState g_plOut;
+    double g_lastMaint = 0;
     std::vector<Crowd> g_crowd;
     std::vector<RE::ObjectRefHandle> g_hidden;   // the real actors hidden while their stand-in plays
     std::atomic<bool> g_useCrowd{ true }, g_dress{ true };
-    std::atomic<int> g_crowdMax{ 8 };
+    std::atomic<int> g_crowdMax{ 0 };   // 0 = no limit
     bool g_playerDressed = false;
     void SetHidden(RE::TESObjectREFR* r, bool hide) {
         if (!r) return;
@@ -597,6 +610,8 @@ namespace {
         g_standIn.reset();
         for (auto& c : g_crowd) if (c.h.get()) hs.push_back(c.h);
         g_crowd.clear();
+        for (auto& d : g_dying) if (d.h.get()) hs.push_back(d.h);
+        g_dying.clear(); g_retired.clear();
         UnhideReal();
         if (hs.empty()) return;
         const double born = g_spawnAt.load();
@@ -623,15 +638,16 @@ namespace {
         RegisterSpawn(ref.get());
         g_standIn = ref->GetHandle(); g_spawnAt = NowSec();
         if (auto a = ref->As<RE::Actor>()) a->EnableAI(false);   // stops it walking off or reacting; it is not hidden
-        g_boneKeys.clear(); g_boneLogged = false; g_playerDressed = false;
+        g_boneKeys.clear(); g_boneLogged = false; g_plOut = OutfitState{};
         { std::lock_guard<std::mutex> lk(g_mx); for (auto& nm : g_trackBones) g_boneKeys.emplace_back(nm.c_str()); }
         Log("Stand-in spawned");
     }
-    void SpawnCrowd();
+    void SpawnCrowd(bool initial);
     void SpawnStandIn() {    // game thread: Trixy's copy plus the other recorded actors
         RemoveStandIn();
         SpawnPlayerClone();
-        SpawnCrowd();
+        SpawnCrowd(true);
+        g_lastMaint = NowSec();
         g_spawnAt = NowSec();
     }
     // The caller holds g_mx.
@@ -678,7 +694,7 @@ namespace {
         std::lock_guard<std::mutex> lk(g_mx);
         return SampleKeys(g_track, sec, v, bones);
     }
-    int DressActor(RE::Actor* a, const std::vector<std::string>& worn);
+    void ApplyOutfit(RE::Actor* a, double sec, std::uint32_t id, OutfitState& st);
     void UpdateStandIn(double sec) {   // game thread, inside Tick
         auto ref = g_standIn.get(); if (!ref) return;
         auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) return;
@@ -686,15 +702,7 @@ namespace {
         if (!SampleTrack(sec, v, bones)) return;
         a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] }, true);
         a->SetRotationZ(v[5]);
-        if (!g_playerDressed && NowSec() - g_spawnAt.load() > 1.5) {
-            g_playerDressed = true;
-            if (g_dress.load()) {
-                std::vector<std::string> worn;
-                { std::lock_guard<std::mutex> lk(g_mx); for (auto& kv : g_actors) if (kv.second.pc) { worn = kv.second.worn; break; } }
-                Log(std::format("Stand-in: dressed with {} recorded items", DressActor(a, worn)));
-            }
-        }
-        { static double lastDiag = 0; if (NowSec() - g_spawnAt.load() > 3.0 && NowSec() - lastDiag > 20.0) { lastDiag = NowSec(); Log(std::format("Stand-in pose check at {:.1f}s: {} recorded bones, {} bone names, pose on: {}", sec, bones.size(), g_boneKeys.size(), g_poseBones.load() ? 1 : 0)); } }
+        if (g_dress.load() && NowSec() - g_spawnAt.load() > 1.5) ApplyOutfit(a.get(), sec, 0, g_plOut);
         if (g_poseBones.load() && !bones.empty()) {
             if (auto* root = a->Get3D()) {
                 std::size_t found = 0;
@@ -720,19 +728,49 @@ namespace {
         auto dh = RE::TESDataHandler::GetSingleton(); if (!dh) return nullptr;
         return dh->LookupForm(local, std::string_view(q.data(), bar));
     }
-    int DressActor(RE::Actor* a, const std::vector<std::string>& worn) {
-        auto em = RE::ActorEquipManager::GetSingleton(); if (!em || !a) return 0;
-        int n = 0;
-        for (auto& q : worn) {
+    // Follows the recorded gear over time: dresses on the first call, then undresses or changes clothes whenever the recording says so
+    // (a SexLab scene taking the shoes off, a corpse being looted).
+    void ApplyOutfit(RE::Actor* a, double sec, std::uint32_t id, OutfitState& st) {
+        auto em = RE::ActorEquipManager::GetSingleton(); if (!em || !a) return;
+        std::vector<std::string> worn; int idx = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            if (g_cam.empty()) return;
+            const ActorInfo* ai = nullptr;
+            if (id == 0) { for (auto& kv : g_actors) if (kv.second.pc) { ai = &kv.second; break; } }
+            else if (auto it = g_actors.find(id); it != g_actors.end()) ai = &it->second;
+            if (!ai) return;
+            if (ai->looks.empty()) worn = ai->worn;
+            else {
+                const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
+                int best = 0;
+                for (int i = 0; i < (int)ai->looks.size(); i++) if (ai->looks[i].t <= t) best = i;
+                idx = best; worn = ai->looks[best].worn;
+            }
+        }
+        if (idx == st.idx) return;
+        int ch = 0;
+        if (st.idx == -2) {   // first time: take off whatever the copy was given by the game
+            auto inv = a->GetInventory([](RE::TESBoundObject& o) { return o.IsArmor(); });
+            for (auto& kv : inv) {
+                if (!kv.first || !kv.second.second || !kv.second.second->IsWorn()) continue;
+                em->UnequipObject(a, kv.first, nullptr, 1, nullptr, false, true, false, true); ch++;
+            }
+        }
+        std::set<std::string> now(worn.begin(), worn.end());
+        for (auto& q : st.eq) if (!now.count(q)) {
+            auto* f = FormFromQ(q); auto* bo = f ? f->As<RE::TESBoundObject>() : nullptr;
+            if (bo) { em->UnequipObject(a, bo, nullptr, 1, nullptr, false, true, false, true); ch++; }
+        }
+        for (auto& q : now) if (!st.eq.count(q)) {
             auto* f = FormFromQ(q); auto* bo = f ? f->As<RE::TESBoundObject>() : nullptr;
             if (!bo) continue;
-            a->AddObjectToContainer(bo, nullptr, 1, nullptr);
-            em->EquipObject(a, bo, nullptr, 1, nullptr, false, true, false, true);
-            n++;
+            if (!st.added.count(q)) { a->AddObjectToContainer(bo, nullptr, 1, nullptr); st.added.insert(q); }
+            em->EquipObject(a, bo, nullptr, 1, nullptr, false, true, false, true); ch++;
         }
-        return n;
+        st.eq = std::move(now); st.idx = idx;
+        Log(std::format("Outfit: actor {:X} now wears {} recorded items (look #{}, {} changes)", id ? id : a->GetFormID(), st.eq.size(), idx, ch));
     }
-
     // ---- stand-in registry: every copy we create is written to standins.txt so that a crash, a quit or a save loaded mid-playback cannot leave copies behind
     fs::path StandFile() { return EdDir() / "standins.txt"; }
     std::mutex g_regMx;
@@ -770,13 +808,16 @@ namespace {
             if (a->IsAIEnabled()) continue;
             a->Disable(); a->SetDelete(true); n++;
         }
-        // Trixy's own copies: any other actor that uses the player's base form with AI switched off
+        // Trixy's own copies: any other actor that uses the player's base form (found through every actor list)
         if (auto pl = RE::ProcessLists::GetSingleton()) {
             auto* pb = pc->GetActorBase();
-            std::vector<RE::ActorHandle> hs(pl->highActorHandles.begin(), pl->highActorHandles.end());
+            std::vector<RE::ActorHandle> hs;
+            for (auto* arr : { &pl->highActorHandles, &pl->middleHighActorHandles, &pl->middleLowActorHandles, &pl->lowActorHandles })
+                hs.insert(hs.end(), arr->begin(), arr->end());
             for (auto& h : hs) {
                 auto a = h.get(); if (!a || a.get() == pc || !pb) continue;
-                if (a->GetActorBase() == pb && !a->IsAIEnabled() && (a->GetFormID() >> 24) == 0xFF) { a->Disable(); a->SetDelete(true); n++; }
+                if (g_standIn.get().get() == a.get()) continue;
+                if (a->GetActorBase() == pb) { a->Disable(); a->SetDelete(true); n++; }
             }
         }
         if (!ids.empty() || n) Log(std::format("Cleanup ({}): {} leftover stand-ins removed", why, n));
@@ -805,8 +846,10 @@ namespace {
         cache[key] = best;
         return best;
     }
-    void SpawnCrowd() {   // game thread
-        g_crowd.clear();
+    bool g_crowdFirst = true;
+    // Spawns stand-ins for recorded actors near the camera that do not have one yet. initial = first call of a zone: no limit per call.
+    void SpawnCrowd(bool initial = true) {   // game thread
+        if (initial) g_crowd.clear();
         if (!g_useCrowd.load()) return;
         auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
         const double sec = g_pos.load();
@@ -820,6 +863,9 @@ namespace {
             for (auto& kv : g_actors) {
                 const ActorInfo& ai = kv.second;
                 if (ai.pc || ai.dead || ai.bq.size() < 3 || ai.keys.size() < 2) continue;
+                bool have = false; for (auto& c : g_crowd) if (c.id == kv.first) { have = true; break; }
+                if (have) continue;
+                if (auto rt = g_retired.find(kv.first); rt != g_retired.end() && NowSec() - rt->second < 8.0) continue;
                 auto it = std::lower_bound(ai.keys.begin(), ai.keys.end(), t, [](const ActKey& k, std::int64_t x) { return k.t < x; });
                 const bool nearT = (it != ai.keys.end() && it->t - t < 3000) || (it != ai.keys.begin() && t - (it - 1)->t < 3000);
                 if (!nearT) continue;
@@ -829,33 +875,76 @@ namespace {
                 if (d < 3500.0) cands.push_back({ kv.first, d });
             }
         }
-        { std::lock_guard<std::mutex> lk(g_mx); Log(std::format("Crowd: {} recorded actors, {} within range of the camera now", g_actors.size(), cands.size())); }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.d < b.d; });
-        if ((int)cands.size() > g_crowdMax.load()) cands.resize(g_crowdMax.load());
+        int room = g_crowdMax.load() > 0 ? g_crowdMax.load() - (int)g_crowd.size() : 100000;
+        if (!initial && room > 3) room = 3;   // arrivals trickle in, a few per second
+        if ((int)cands.size() > room) cands.resize(room > 0 ? room : 0);
         int made = 0, hid = 0;
         for (auto& c : cands) {
-            std::string bq, race; int sex = -1; std::vector<std::string> worn, bones;
+            std::string bq, race; int sex = -1; std::vector<std::string> bones;
             {
                 std::lock_guard<std::mutex> lk(g_mx);
-                auto& ai = g_actors[c.id]; bq = ai.bq; worn = ai.worn; race = ai.race; sex = ai.sex;
+                auto& ai = g_actors[c.id]; bq = ai.bq; race = ai.race; sex = ai.sex;
                 if (auto it = g_actorBones.find(c.id); it != g_actorBones.end()) bones = it->second;
             }
             auto* f = FormFromQ(bq); auto* npc = f ? f->As<RE::TESNPC>() : nullptr;
             if (!npc) {
                 npc = FallbackNpc(race, sex);
-                if (!npc) { Log("Crowd: base form not found for " + bq + " and no " + race + " NPC to borrow"); continue; }
+                if (!npc) { Log("Crowd: base form not found for " + bq + " and no " + race + " NPC to borrow"); g_retired[c.id] = NowSec() + 1e6; continue; }
                 Log(std::format("Crowd: {} is not in this save, using a stand-in {} ({:X})", bq, race, npc->GetFormID()));
             }
             auto ref = pc->PlaceObjectAtMe(npc, false);
             if (!ref) continue;
             RegisterSpawn(ref.get());
             if (auto a = ref->As<RE::Actor>()) a->EnableAI(false);
-            Crowd cr; cr.h = ref->GetHandle(); cr.id = c.id; cr.born = NowSec(); cr.worn = worn;
+            Crowd cr; cr.h = ref->GetHandle(); cr.id = c.id; cr.born = NowSec();
             for (auto& nm : bones) cr.keys.emplace_back(nm.c_str());
+            if (auto* real = RE::TESForm::LookupByID<RE::Actor>(c.id)) if (real != pc) { SetHidden(real, true); cr.real = real->GetHandle(); g_hidden.push_back(real->GetHandle()); hid++; }
             g_crowd.push_back(std::move(cr)); made++;
-            if (auto* real = RE::TESForm::LookupByID<RE::Actor>(c.id)) if (real != pc) { SetHidden(real, true); g_hidden.push_back(real->GetHandle()); hid++; }
         }
-        Log(std::format("Crowd: {} stand-ins spawned for other recorded actors, {} real actors hidden", made, hid));
+        if (initial || made) Log(std::format("Crowd: {} new stand-ins ({} now), {} real actors hidden, {} candidates in range", made, g_crowd.size(), hid, cands.size()));
+    }
+    // Once a second while playing: bring in actors that have arrived, send away stand-ins whose actor is gone.
+    void MaintainCrowd(double sec) {   // game thread
+        const double now = NowSec();
+        for (std::size_t i = 0; i < g_dying.size();) {   // second step of a retirement: delete
+            if (now >= g_dying[i].at) { if (auto r = g_dying[i].h.get()) r->SetDelete(true); g_dying.erase(g_dying.begin() + i); }
+            else i++;
+        }
+        if (now - g_lastMaint < 1.0) return;
+        g_lastMaint = now;
+        float cc[7]; if (!Sample(sec, cc)) return;
+        {   // retire
+            std::vector<std::size_t> gone;
+            std::lock_guard<std::mutex> lk(g_mx);
+            if (!g_cam.empty()) {
+                const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
+                for (std::size_t i = 0; i < g_crowd.size(); i++) {
+                    auto& c = g_crowd[i]; if (now - c.born < 6.0) continue;
+                    auto it = g_actors.find(c.id); bool far = true;
+                    if (it != g_actors.end() && !it->second.keys.empty()) {
+                        const auto& ks = it->second.keys;
+                        auto kt = std::lower_bound(ks.begin(), ks.end(), t, [](const ActKey& k, std::int64_t x) { return k.t < x; });
+                        const bool nearT = (kt != ks.end() && kt->t - t < 6000) || (kt != ks.begin() && t - (kt - 1)->t < 6000);
+                        if (nearT) {
+                            const ActKey& k = (kt == ks.end()) ? ks.back() : *kt;
+                            const double dx = k.v[0] - cc[0], dy = k.v[1] - cc[1], dz = k.v[2] - cc[2];
+                            far = std::sqrt(dx * dx + dy * dy + dz * dz) > 6500.0;
+                        }
+                    }
+                    if (far) gone.push_back(i);
+                }
+            }
+            for (auto i = gone.rbegin(); i != gone.rend(); ++i) {
+                Crowd c = std::move(g_crowd[*i]); g_crowd.erase(g_crowd.begin() + *i);
+                if (auto r = c.h.get()) { r->Disable(); g_dying.push_back({ c.h, now + 2.0 }); }
+                if (auto rr = c.real.get()) SetHidden(rr.get(), false);
+                g_hidden.erase(std::remove_if(g_hidden.begin(), g_hidden.end(), [&](const RE::ObjectRefHandle& h) { return h == c.real; }), g_hidden.end());
+                g_retired[c.id] = now;
+            }
+            if (!gone.empty()) Log(std::format("Crowd: {} stand-ins retired, {} left", gone.size(), g_crowd.size()));
+        }
+        SpawnCrowd(false);
     }
     void PoseBones(RE::Actor* a, const std::vector<RE::BSFixedString>& keys, const std::vector<std::array<float, 8>>& bones) {
         auto* root = a->Get3D(); if (!root || bones.empty()) return;
@@ -872,16 +961,15 @@ namespace {
     }
     long g_crowdTick = 0;
     void UpdateCrowd(double sec) {   // game thread, inside Tick
+        if (!g_useCrowd.load()) return;
+        MaintainCrowd(sec);
         if (g_crowd.empty()) return;
         ++g_crowdTick;
         if (g_crowdTick % 90 == 0) for (auto& h : g_hidden) if (auto r = h.get()) SetHidden(r.get(), true);
         for (auto& c : g_crowd) {
             auto ref = c.h.get(); if (!ref) continue;
             auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) continue;
-            if (!c.dressed && NowSec() - c.born > 1.5) {
-                c.dressed = true;
-                if (g_dress.load()) { const int n = DressActor(a, c.worn); Log(std::format("Crowd: dressed actor {:X} with {} items", c.id, n)); }
-            }
+            if (g_dress.load() && NowSec() - c.born > 1.5) ApplyOutfit(a.get(), sec, c.id, c.out);
             float v[7]; std::vector<std::array<float, 8>> bones; bool ok;
             { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); ok = it != g_actors.end() && SampleKeys(it->second.keys, sec, v, bones); }
             if (!ok) continue;
@@ -1093,7 +1181,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.21 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.22 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1136,9 +1224,12 @@ namespace {
                 Text("Some NPCs may still be frozen from an earlier run (frozen.txt exists).");
                 if (Button("Restore NPCs")) { SKSE::GetTaskInterface()->AddTask([] { RestoreNpcs(); RestoreNpcsFromFile(); }); }
             }
+            if (!g_play.load() && !g_busy.load()) {
+                if (Button("Debug: clean up duplicate copies of your character around here")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupLeftovers("button"); RE::DebugNotification(std::format("Director Editor: removed {} copies", n).c_str()); });
+            }
             bool uc = g_useCrowd.load(); if (Checkbox("Other actors: bring back stand-ins for the recorded NPCs near the action (real ones are hidden meanwhile)", &uc)) g_useCrowd = uc;
             bool dr = g_dress.load(); if (Checkbox("Dress the stand-ins from the recorded gear", &dr)) g_dress = dr;
-            int cm = g_crowdMax.load(); if (SliderInt("Most other stand-ins at once", &cm, 0, 16)) g_crowdMax = cm;
+            int cm = g_crowdMax.load(); if (SliderInt("Most other stand-ins at once (0 = all)", &cm, 0, 200)) g_crowdMax = cm;
             { std::lock_guard<std::mutex> lk(g_mx); int na = 0; for (auto& kv : g_actors) if (!kv.second.pc) na++; Text("Other recorded actors with tracks: %d", na); }
             bool pb = g_poseBones.load(); if (Checkbox("Move the stand-in's bones from the recording (experimental)", &pb)) g_poseBones = pb;
             { std::lock_guard<std::mutex> lk(g_mx); Text("Player track in this recording: %d samples, %d bones", (int)g_track.size(), (int)g_trackBones.size()); }
@@ -1171,7 +1262,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.21 loaded");
+    Log("Director Mode: Editor 0.22 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

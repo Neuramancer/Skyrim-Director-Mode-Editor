@@ -2,7 +2,11 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.21)
+## Existing features (as of 0.22)
+- Crowd that follows the action (0.22): every second the Editor brings in recorded actors who have arrived near the camera (summoned NPCs included) and sends away stand-ins whose actor has left. Limit slider: 0 = all (default), up to 200. Each zone change resets the old zone first.
+- Gear follows the recording (0.22): stand-ins undress, change clothes or take their shoes off exactly when the recording says so (sex scenes, looting). Fixes the heels floating above partners in scenes.
+- Bone data is shared fairly over the whole recording (0.22), so actors in later zones animate too, not only the first minutes.
+- Debug button "clean up duplicate copies of your character around here" (0.22).
 - Leftover cleanup (0.21): every stand-in is listed in `standins.txt`; copies left by a crash, quit or autosave are deleted when a save loads and at the next playback. Extra copies of the player base with AI off are swept too.
 - Recorded actors whose own form is not in this save (temporary forms, e.g. spawned draugr) are replaced by a plain NPC of the same race and sex (0.21).
 - Other recorded actors as stand-ins, dressed from recorded gear (0.20).
@@ -17,6 +21,13 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.22
+- New: crowd arrivals and retirements every second; actor limit 0 = all, up to 200.
+- New: outfit changes played back from every look line of the recording.
+- Fixed: bones were only kept for the first part of a recording (a shared budget ran out), so later zones stood in one pose. Now spread over time.
+- New: debug cleanup button for leftover Trixy copies in all actor lists.
+- Needs Recorder build 27 recordings for per-zone gear updates; older recordings still play with their first look and later changes.
 
 ### 0.21
 - New: stand-in registry and leftover cleanup (see above).

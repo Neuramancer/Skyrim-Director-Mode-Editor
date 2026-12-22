@@ -578,7 +578,7 @@ namespace {
     bool g_playerDressed = false;
     void SetHidden(RE::TESObjectREFR* r, bool hide) {
         if (!r) return;
-        if (auto* n3 = r->Get3D()) { if (hide) n3->flags.set(RE::NiAVObject::Flag::kHidden); else n3->flags.reset(RE::NiAVObject::Flag::kHidden); }
+        if (auto* n3 = r->Get3D()) { if (hide) n3->GetFlags().set(RE::NiAVObject::Flag::kHidden); else n3->GetFlags().reset(RE::NiAVObject::Flag::kHidden); }
     }
     void UnhideReal() {
         for (auto& h : g_hidden) if (auto r = h.get()) SetHidden(r.get(), false);

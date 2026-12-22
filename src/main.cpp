@@ -702,7 +702,7 @@ namespace {
         if (!SampleTrack(sec, v, bones)) return;
         a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] }, true);
         a->SetRotationZ(v[5]);
-        if (g_dress.load() && NowSec() - g_spawnAt.load() > 1.5) ApplyOutfit(a.get(), sec, 0, g_plOut);
+        if (g_dress.load() && NowSec() - g_spawnAt.load() > 1.5) ApplyOutfit(a, sec, 0, g_plOut);
         if (g_poseBones.load() && !bones.empty()) {
             if (auto* root = a->Get3D()) {
                 std::size_t found = 0;
@@ -921,7 +921,7 @@ namespace {
                 const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
                 for (std::size_t i = 0; i < g_crowd.size(); i++) {
                     auto& c = g_crowd[i]; if (now - c.born < 6.0) continue;
-                    auto it = g_actors.find(c.id); bool far = true;
+                    auto it = g_actors.find(c.id); bool gone1 = true;
                     if (it != g_actors.end() && !it->second.keys.empty()) {
                         const auto& ks = it->second.keys;
                         auto kt = std::lower_bound(ks.begin(), ks.end(), t, [](const ActKey& k, std::int64_t x) { return k.t < x; });
@@ -929,10 +929,10 @@ namespace {
                         if (nearT) {
                             const ActKey& k = (kt == ks.end()) ? ks.back() : *kt;
                             const double dx = k.v[0] - cc[0], dy = k.v[1] - cc[1], dz = k.v[2] - cc[2];
-                            far = std::sqrt(dx * dx + dy * dy + dz * dz) > 6500.0;
+                            gone1 = std::sqrt(dx * dx + dy * dy + dz * dz) > 6500.0;
                         }
                     }
-                    if (far) gone.push_back(i);
+                    if (gone1) gone.push_back(i);
                 }
             }
             for (auto i = gone.rbegin(); i != gone.rend(); ++i) {
@@ -969,7 +969,7 @@ namespace {
         for (auto& c : g_crowd) {
             auto ref = c.h.get(); if (!ref) continue;
             auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) continue;
-            if (g_dress.load() && NowSec() - c.born > 1.5) ApplyOutfit(a.get(), sec, c.id, c.out);
+            if (g_dress.load() && NowSec() - c.born > 1.5) ApplyOutfit(a, sec, c.id, c.out);
             float v[7]; std::vector<std::array<float, 8>> bones; bool ok;
             { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); ok = it != g_actors.end() && SampleKeys(it->second.keys, sec, v, bones); }
             if (!ok) continue;

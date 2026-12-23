@@ -1297,7 +1297,8 @@ namespace {
     // =====================================================================================================
     // Radial menu (Shift+R) and timeline overlay
     // =====================================================================================================
-    MENU_WINDOW g_radialWin = nullptr, g_timeWin = nullptr;
+    MENU_WINDOW g_radialWin = nullptr;
+    MENU_WINDOW g_timeWin = nullptr;
     int g_radCat = -1;
     struct RItem { const char* label; int id; };
     struct RCat { const char* label; std::vector<RItem> items; };

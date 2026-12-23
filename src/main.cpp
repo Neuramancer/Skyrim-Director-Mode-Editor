@@ -570,7 +570,8 @@ namespace {
     }
 
     // ---- stand-in actor: a copy of the player's character that follows the recorded player path
-    std::atomic<bool> g_useStandIn{ true }, g_poseBones{ true };
+    std::atomic<bool> g_useStandIn{ true }, g_poseBones{ true }, g_fullBones{ false };   // g_fullBones: also copy bone positions and scale (can stretch bodies that differ from the recorded one)
+    inline bool KeepTranslate(const RE::BSFixedString& n) { const char* c = n.c_str(); return c && (std::strstr(c, "COM") || std::strstr(c, "Pelvis") || std::strstr(c, "Root")); }
     RE::ObjectRefHandle g_standIn;
     std::vector<RE::BSFixedString> g_boneKeys;   // game thread only
     bool g_boneLogged = false;
@@ -711,8 +712,8 @@ namespace {
                     if (auto* nd = root->GetObjectByName(g_boneKeys[i])) {
                         const auto& b = bones[i];
                         nd->local.rotate = FromQuat(b[0], b[1], b[2], b[3]);
-                        nd->local.translate = { b[4], b[5], b[6] };
-                        nd->local.scale = b[7];
+                        if (g_fullBones.load() || KeepTranslate(g_boneKeys[i])) { nd->local.translate = { b[4], b[5], b[6] }; }
+                        if (g_fullBones.load()) nd->local.scale = b[7];
                         found++;
                     }
                 }
@@ -953,8 +954,8 @@ namespace {
             if (auto* nd = root->GetObjectByName(keys[i])) {
                 const auto& b = bones[i];
                 nd->local.rotate = FromQuat(b[0], b[1], b[2], b[3]);
-                nd->local.translate = { b[4], b[5], b[6] };
-                nd->local.scale = b[7];
+                if (g_fullBones.load() || KeepTranslate(keys[i])) nd->local.translate = { b[4], b[5], b[6] };
+                if (g_fullBones.load()) nd->local.scale = b[7];
             }
         }
         RE::NiUpdateData ud{}; root->Update(ud);
@@ -1093,8 +1094,31 @@ namespace {
         SKSE::GetTaskInterface()->AddTask([] { RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); });
         if (g_auto.load()) ReturnHome();
     }
+    // Recorder and Editor are separate plugins: they share these named events so only one of them works at a time.
+    HANDLE SharedEv(const char* name) {   // kept open for the life of the game: a named event vanishes when its last handle closes
+        static std::mutex mx; static std::map<std::string, HANDLE> hs;
+        std::lock_guard<std::mutex> lk(mx);
+        auto it = hs.find(name); if (it != hs.end()) return it->second;
+        HANDLE h = CreateEventA(nullptr, TRUE, FALSE, name); hs[name] = h; return h;
+    }
+    bool EvIsSet(const char* name) { HANDLE h = SharedEv(name); return h && WaitForSingleObject(h, 0) == WAIT_OBJECT_0; }
+    void EvSet(const char* name, bool on) { HANDLE h = SharedEv(name); if (!h) return; if (on) SetEvent(h); else ResetEvent(h); }
+    void Start();
     void Start() {
         if (g_cam.size() < 2 || g_busy.load()) return;
+        if (EvIsSet("DirectorMode_RecordingActive")) {   // a recording is running: ask the Recorder to stop it first, then carry on
+            Note("A recording is running: stopping it first...");
+            EvSet("DirectorMode_StopRecordingReq", true);
+            g_busy = true;
+            std::thread([] {
+                for (int i = 0; i < 40 && EvIsSet("DirectorMode_RecordingActive"); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                EvSet("DirectorMode_StopRecordingReq", false);
+                g_busy = false;
+                if (EvIsSet("DirectorMode_RecordingActive")) { Note("The recording did not stop: playback cancelled."); return; }
+                SKSE::GetTaskInterface()->AddTask([] { Start(); });
+            }).detach();
+            return;
+        }
         Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place;
             int idx = -1; for (int i = 0; i < (int)g_places.size(); i++) if (g_places[i].rel <= g_pos.load() + 0.05) idx = i;
             if (idx < 0 && !g_places.empty()) idx = 0;
@@ -1153,6 +1177,8 @@ namespace {
 
     // Runs on the game thread, inside the engine's own camera update (see the hook below), once per frame.
     void Tick() {
+        { static bool lastPlay = false; const bool pl = g_play.load(); if (pl != lastPlay) { lastPlay = pl; EvSet("DirectorMode_PlaybackActive", pl); }
+          if (pl && EvIsSet("DirectorMode_StopPlaybackReq")) { EvSet("DirectorMode_StopPlaybackReq", false); Note("Playback stopped because a recording was started."); SKSE::GetTaskInterface()->AddTask([] { Stop(); }); } }
         if (g_play.load()) {
             auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             if (!g_travelBusy.load() && g_auto.load()) CheckZoneChange();
@@ -1181,7 +1207,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.22 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.23 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1232,6 +1258,7 @@ namespace {
             int cm = g_crowdMax.load(); if (SliderInt("Most other stand-ins at once (0 = all)", &cm, 0, 200)) g_crowdMax = cm;
             { std::lock_guard<std::mutex> lk(g_mx); int na = 0; for (auto& kv : g_actors) if (!kv.second.pc) na++; Text("Other recorded actors with tracks: %d", na); }
             bool pb = g_poseBones.load(); if (Checkbox("Move the stand-in's bones from the recording (experimental)", &pb)) g_poseBones = pb;
+            bool fb = g_fullBones.load(); if (Checkbox("Also copy bone positions and scale (can stretch bodies; off = rotations only)", &fb)) g_fullBones = fb;
             { std::lock_guard<std::mutex> lk(g_mx); Text("Player track in this recording: %d samples, %d bones", (int)g_track.size(), (int)g_trackBones.size()); }
             if (g_saved.valid) {
                 Text("Saved starting place: %s (%.0f, %.0f, %.0f)", (g_saved.interior ? g_saved.cellEd : g_saved.wsEd).c_str(), g_saved.x, g_saved.y, g_saved.z);
@@ -1262,7 +1289,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.22 loaded");
+    Log("Director Mode: Editor 0.23 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

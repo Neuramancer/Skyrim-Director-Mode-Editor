@@ -2,7 +2,9 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.22)
+## Existing features (as of 0.23)
+- Recording and playback never run together (0.23): Play stops a running recording first; starting a recording stops a playback (needs Recorder build 28).
+- Bone playback copies rotations only by default (0.23); positions and scale are opt-in ("Also copy bone positions and scale"). Fixes folded spines and stretched skeletons on stand-ins whose body differs from the recorded one.
 - Crowd that follows the action (0.22): every second the Editor brings in recorded actors who have arrived near the camera (summoned NPCs included) and sends away stand-ins whose actor has left. Limit slider: 0 = all (default), up to 200. Each zone change resets the old zone first.
 - Gear follows the recording (0.22): stand-ins undress, change clothes or take their shoes off exactly when the recording says so (sex scenes, looting). Fixes the heels floating above partners in scenes.
 - Bone data is shared fairly over the whole recording (0.22), so actors in later zones animate too, not only the first minutes.
@@ -21,6 +23,10 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.23
+- New: recording/playback exclusion through shared signals with the Recorder.
+- Changed: bone playback is rotation-only (plus root and pelvis positions) unless the new checkbox is on.
 
 ### 0.22
 - New: crowd arrivals and retirements every second; actor limit 0 = all, up to 200.

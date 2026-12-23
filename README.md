@@ -2,7 +2,10 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.23)
+## Existing features (as of 0.24)
+- Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
+- Timeline window (0.24): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
+- Camera system, step 1 (0.24): recorded camera, free fly (the engine's own free camera), first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track; the camera's forward and up axes are measured from the recording itself (see the log line "Camera axes measured").
 - Recording and playback never run together (0.23): Play stops a running recording first; starting a recording stops a playback (needs Recorder build 28).
 - Bone playback copies rotations only by default (0.23); positions and scale are opt-in ("Also copy bone positions and scale"). Fixes folded spines and stretched skeletons on stand-ins whose body differs from the recorded one.
 - Crowd that follows the action (0.22): every second the Editor brings in recorded actors who have arrived near the camera (summoned NPCs included) and sends away stand-ins whose actor has left. Limit slider: 0 = all (default), up to 200. Each zone change resets the old zone first.
@@ -23,6 +26,9 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.24
+- New: radial menu, timeline window, camera rigs (see above). Not yet: rigs saved to a file next to the recording, director cuts, keyframed rigs, focal length/roll/shake (next steps of the camera system).
 
 ### 0.23
 - New: recording/playback exclusion through shared signals with the Recorder.

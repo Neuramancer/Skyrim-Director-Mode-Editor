@@ -1175,6 +1175,93 @@ namespace {
         }).detach();
     }
 
+
+    // =====================================================================================================
+    // Camera rigs (step 1 of the in-game editor): the same camera modes as the browser Viewer, driven from the recorded player track
+    // =====================================================================================================
+    enum { CM_RECORDED, CM_FREE, CM_FIRST, CM_BEHIND, CM_LAG, CM_SIDEL, CM_SIDER, CM_FACE, CM_COUNT };
+    int g_camMode = CM_RECORDED;
+    float g_rigDist = 220.f, g_rigFace = 90.f, g_rigHeight = 110.f, g_rigAim = 140.f, g_rigOrbit = 0.f, g_rigLag = 0.45f;
+    std::vector<float> g_marks;   // camera bookmarks (seconds)
+    // which local axis of the camera node looks forward / up: measured from the recording itself the first time a rig is used
+    int g_axF = 1, g_axU = 2; float g_sF = 1.f, g_sU = 1.f; bool g_axisCal = false;
+    const char* kCamNames[CM_COUNT] = { "Recorded camera", "Free fly", "First person", "Behind (locked)", "Behind (lag)", "Side left", "Side right", "Face cam" };
+
+    void CalibrateAxes() {
+        g_axisCal = true;
+        double len = 0; { std::lock_guard<std::mutex> lk(g_mx); if (g_cam.size() >= 2) len = (g_cam.back().t - g_cam.front().t) / 1000.0; }
+        double fs[6] = { 0, 0, 0, 0, 0, 0 }, us[6] = { 0, 0, 0, 0, 0, 0 }; int n = 0;
+        for (double t = 0; t < len && n < 150; t += 0.7) {
+            float c[7], v[7]; std::vector<std::array<float, 8>> b;
+            if (!Sample(t, c) || !SampleTrack(t, v, b)) continue;
+            const double dx = v[0] - c[0], dy = v[1] - c[1], dz = v[2] + 120.0 - c[2];
+            const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (d < 60.0 || d > 700.0) continue;
+            const RE::NiMatrix3 R = FromQuat(c[3], c[4], c[5], c[6]);
+            for (int k = 0; k < 3; k++) {
+                const double ax = R.entry[0][k], ay = R.entry[1][k], az = R.entry[2][k];
+                const double fd = (ax * dx + ay * dy + az * dz) / d;
+                fs[k * 2] += fd; fs[k * 2 + 1] -= fd;
+                us[k * 2] += az; us[k * 2 + 1] -= az;
+            }
+            n++;
+        }
+        if (n < 5) { Log("Camera axes: too few samples, using the usual ones (forward +Y, up +Z)"); return; }
+        int bf = 0; for (int i = 1; i < 6; i++) if (fs[i] > fs[bf]) bf = i;
+        g_axF = bf / 2; g_sF = (bf % 2 == 0) ? 1.f : -1.f;
+        int bu = -1; for (int i = 0; i < 6; i++) { if (i / 2 == g_axF) continue; if (bu < 0 || us[i] > us[bu]) bu = i; }
+        g_axU = bu / 2; g_sU = (bu % 2 == 0) ? 1.f : -1.f;
+        Log(std::format("Camera axes measured from {} samples: forward axis {} sign {:+.0f} (score {:.2f}), up axis {} sign {:+.0f} (score {:.2f})", n, g_axF, g_sF, fs[bf] / n, g_axU, g_sU, us[bu] / n));
+    }
+    RE::NiMatrix3 LookMatrix(const double p[3], const double t[3], bool levelOnly) {
+        double f[3] = { t[0] - p[0], t[1] - p[1], t[2] - p[2] };
+        if (levelOnly) f[2] = 0;
+        double fl = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]); if (fl < 1e-6) { f[1] = 1; fl = 1; }
+        for (auto& x : f) x /= fl;
+        double r[3] = { f[1], -f[0], 0 }; double rl = std::sqrt(r[0] * r[0] + r[1] * r[1]);
+        if (rl < 1e-6) { r[0] = 1; r[1] = 0; rl = 1; }
+        r[0] /= rl; r[1] /= rl;
+        const double u[3] = { r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0] };
+        double col[3][3];   // columns of the node's rotation
+        for (int i = 0; i < 3; i++) { col[g_axF][i] = f[i] * g_sF; col[g_axU][i] = u[i] * g_sU; }
+        const int k = 3 - g_axF - g_axU, a = (k + 1) % 3, b = (k + 2) % 3;   // the remaining axis completes a right-handed set
+        col[k][0] = col[a][1] * col[b][2] - col[a][2] * col[b][1];
+        col[k][1] = col[a][2] * col[b][0] - col[a][0] * col[b][2];
+        col[k][2] = col[a][0] * col[b][1] - col[a][1] * col[b][0];
+        RE::NiMatrix3 m;
+        for (int c = 0; c < 3; c++) for (int r2 = 0; r2 < 3; r2++) m.entry[r2][c] = (float)col[c][r2];
+        return m;
+    }
+    // Camera pose for the chosen rig. The rigs follow the recorded player track; returns false when there is none.
+    bool RigPose(double sec, double dt, RE::NiPoint3& outPos, RE::NiMatrix3& outRot) {
+        float v[7]; std::vector<std::array<float, 8>> b;
+        if (!SampleTrack(sec, v, b)) return false;
+        if (!g_axisCal) CalibrateAxes();
+        static bool smInit = false; static double sx = 0, sy = 0, sz = 0, syaw = 0;
+        double bx = v[0], by = v[1], bz = v[2], yaw = v[5];
+        if (g_camMode == CM_LAG) {
+            if (!smInit || std::hypot(bx - sx, by - sy) > 1200.0) { sx = bx; sy = by; sz = bz; syaw = yaw; smInit = true; }
+            const double a = 1.0 - std::exp(-dt / std::max(0.05, (double)g_rigLag));
+            double dy = yaw - syaw; while (dy > 3.14159265) dy -= 6.2831853; while (dy < -3.14159265) dy += 6.2831853;
+            sx += (bx - sx) * a; sy += (by - sy) * a; sz += (bz - sz) * a; syaw += dy * a;
+            bx = sx; by = sy; bz = sz; yaw = syaw;
+        } else smInit = false;
+        const double ya = yaw + g_rigOrbit * 3.14159265 / 180.0;
+        const double fx = std::sin(ya), fy = std::cos(ya), rx = std::cos(ya), ry = -std::sin(ya);
+        double p[3], t[3] = { bx, by, bz + g_rigAim };
+        bool level = false;
+        switch (g_camMode) {
+        case CM_FIRST: p[0] = bx + std::sin(yaw) * 12; p[1] = by + std::cos(yaw) * 12; p[2] = bz + 150.0; t[0] = p[0] + fx * 100; t[1] = p[1] + fy * 100; t[2] = p[2]; level = true; break;
+        case CM_SIDEL: p[0] = bx - rx * g_rigDist; p[1] = by - ry * g_rigDist; p[2] = bz + g_rigHeight; break;
+        case CM_SIDER: p[0] = bx + rx * g_rigDist; p[1] = by + ry * g_rigDist; p[2] = bz + g_rigHeight; break;
+        case CM_FACE: p[0] = bx + fx * g_rigFace; p[1] = by + fy * g_rigFace; p[2] = bz + g_rigAim; break;
+        default: p[0] = bx - fx * g_rigDist; p[1] = by - fy * g_rigDist; p[2] = bz + g_rigHeight; break;   // behind, locked or lag
+        }
+        outPos = RE::NiPoint3{ (float)p[0], (float)p[1], (float)p[2] };
+        outRot = LookMatrix(p, t, level);
+        return true;
+    }
+
     // Runs on the game thread, inside the engine's own camera update (see the hook below), once per frame.
     void Tick() {
         { static bool lastPlay = false; const bool pl = g_play.load(); if (pl != lastPlay) { lastPlay = pl; EvSet("DirectorMode_PlaybackActive", pl); }
@@ -1183,13 +1270,16 @@ namespace {
             auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             if (!g_travelBusy.load() && g_auto.load()) CheckZoneChange();
             if (g_lastTick > 0 && !g_paused.load() && !g_travelBusy.load()) g_pos = g_pos.load() + (now - g_lastTick) * g_speed;
+            const double dtTick = g_lastTick > 0 ? std::min(0.25, now - g_lastTick) : 0.016;
             g_lastTick = now;
             float c[7];
             const bool more = Sample(g_pos.load(), c);
-            if (auto pc = RE::PlayerCamera::GetSingleton(); pc && pc->cameraRoot) {
+            if (auto pc = RE::PlayerCamera::GetSingleton(); pc && pc->cameraRoot && g_camMode != CM_FREE) {   // free fly: the engine's own free camera keeps control
                 auto* root = pc->cameraRoot.get();
-                root->local.translate = { c[0], c[1], c[2] };
-                root->local.rotate = FromQuat(c[3], c[4], c[5], c[6]);
+                RE::NiPoint3 rp; RE::NiMatrix3 rr; bool rig = false;
+                if (g_camMode != CM_RECORDED && !g_travelBusy.load()) rig = RigPose(g_pos.load(), dtTick, rp, rr);
+                if (rig) { root->local.translate = rp; root->local.rotate = rr; }
+                else { root->local.translate = { c[0], c[1], c[2] }; root->local.rotate = FromQuat(c[3], c[4], c[5], c[6]); }
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
             if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); }
@@ -1204,10 +1294,160 @@ namespace {
         }
     }
 
+    // =====================================================================================================
+    // Radial menu (Shift+R) and timeline overlay
+    // =====================================================================================================
+    MENU_WINDOW g_radialWin = nullptr, g_timeWin = nullptr;
+    int g_radCat = -1;
+    struct RItem { const char* label; int id; };
+    struct RCat { const char* label; std::vector<RItem> items; };
+    const std::vector<RCat>& RadialCats() {
+        static const std::vector<RCat> cats = {
+            { "Recording", { { "Start / stop", 1 }, { "Marker", 2 }, { "Clear markers", 3 }, { "Skin dump", 4 } } },
+            { "Playback", { { "Play / stop", 10 }, { "Pause", 11 }, { "Slower", 12 }, { "Faster", 13 }, { "Timeline", 14 } } },
+            { "Camera", { { "Recorded", 20 }, { "Free fly", 21 }, { "First person", 22 }, { "Behind", 23 }, { "Behind lag", 24 }, { "Side left", 25 }, { "Side right", 26 }, { "Face cam", 27 } } },
+            { "Tools", { { "Clean up copies", 30 }, { "Restore NPCs", 31 }, { "Settings panel", 32 } } },
+        };
+        return cats;
+    }
+    double Duration() { std::lock_guard<std::mutex> lk(g_mx); return g_cam.size() >= 2 ? (g_cam.back().t - g_cam.front().t) / 1000.0 : 0.0; }
+    void DoRadial(int id) {   // game thread
+        switch (id) {
+        case 1: EvSet("DirectorMode_Cmd_Record", true); break;
+        case 2: EvSet("DirectorMode_Cmd_Marker", true); break;
+        case 3: EvSet("DirectorMode_Cmd_ClearMarkers", true); break;
+        case 4: EvSet("DirectorMode_Cmd_Skin", true); break;
+        case 10: if (g_play.load()) Stop(); else Start(); break;
+        case 11: g_paused = !g_paused.load(); break;
+        case 12: g_speed = std::max(0.125f, g_speed * 0.5f); break;
+        case 13: g_speed = std::min(8.f, g_speed * 2.f); break;
+        case 14: if (g_timeWin) g_timeWin->IsOpen = true; break;
+        case 30: { const int n = CleanupLeftovers("radial menu"); RE::DebugNotification(std::format("Director Editor: removed {} copies", n).c_str()); break; }
+        case 31: RestoreNpcs(); RestoreNpcsFromFile(); break;
+        case 32: SKSEMenuFramework::OpenMainMenu(); break;
+        default: if (id >= 20 && id < 20 + CM_COUNT) g_camMode = id - 20; break;
+        }
+    }
+    void __stdcall RenderRadial() {
+        using namespace ImGuiMCP;
+        auto io = GetIO(); auto draw = GetForegroundDrawList(); if (!io || !draw || !g_radialWin) return;
+        const ImVec2 sz = io->DisplaySize; const ImVec2 c{ sz.x * 0.5f, sz.y * 0.5f };
+        const ImVec2 mp = GetMousePos();
+        const float dx = mp.x - c.x, dy = mp.y - c.y, rad = std::sqrt(dx * dx + dy * dy);
+        float ang = std::atan2(dx, -dy); if (ang < 0) ang += 6.2831853f;   // 0 = straight up, clockwise
+        const auto& cats = RadialCats();
+        const float r0 = 60.f, r1 = 140.f, r2 = 150.f, r3 = 270.f;
+        auto sector = [&](float ra, float rb, float a0, float a1, ImU32 col) {
+            const int steps = 10;
+            for (int i = 0; i < steps; i++) {
+                const float u0 = a0 + (a1 - a0) * i / steps, u1 = a0 + (a1 - a0) * (i + 1) / steps;
+                const ImVec2 p1{ c.x + std::sin(u0) * ra, c.y - std::cos(u0) * ra }, p2{ c.x + std::sin(u0) * rb, c.y - std::cos(u0) * rb };
+                const ImVec2 p3{ c.x + std::sin(u1) * rb, c.y - std::cos(u1) * rb }, p4{ c.x + std::sin(u1) * ra, c.y - std::cos(u1) * ra };
+                ImDrawListManager::AddQuadFilled(draw, p1, p2, p3, p4, col);
+            }
+        };
+        auto label = [&](const char* t, float r, float a, ImU32 col) {
+            const ImVec2 ts = CalcTextSize(t);
+            ImDrawListManager::AddText(draw, ImVec2(c.x + std::sin(a) * r - ts.x * 0.5f, c.y - std::cos(a) * r - ts.y * 0.5f), col, t);
+        };
+        ImDrawListManager::AddCircleFilled(draw, c, r0 - 6.f, IM_COL32(15, 15, 20, 190), 32);
+        label("Close", 0.f, 0.f, IM_COL32(230, 230, 230, 255));
+        int hoverCat = -1, hoverItem = -1;
+        const int nc = (int)cats.size(); const float gap = 0.03f;
+        for (int i = 0; i < nc; i++) {
+            const float a0 = 6.2831853f * i / nc + gap, a1 = 6.2831853f * (i + 1) / nc - gap;
+            const bool hov = rad > r0 && rad < r1 && ang > a0 && ang < a1;
+            if (hov) hoverCat = i;
+            sector(r0, r1, a0, a1, i == g_radCat ? IM_COL32(60, 120, 200, 230) : hov ? IM_COL32(70, 70, 90, 230) : IM_COL32(30, 30, 40, 215));
+            label(cats[i].label, (r0 + r1) * 0.5f, (a0 + a1) * 0.5f, IM_COL32(240, 240, 240, 255));
+        }
+        if (g_radCat >= 0 && g_radCat < nc) {
+            const auto& items = cats[g_radCat].items; const int ni = (int)items.size();
+            const float base = 6.2831853f * (g_radCat + 0.5f) / nc;   // the items fan out around their category
+            const float span = std::min(6.2831853f * 0.9f, 0.55f * ni + 0.3f);
+            for (int i = 0; i < ni; i++) {
+                const float a0 = base - span * 0.5f + span * i / ni + gap * 0.5f, a1 = base - span * 0.5f + span * (i + 1) / ni - gap * 0.5f;
+                float aa = ang; while (aa < a0 - 3.1415f) aa += 6.2831853f; while (aa > a0 + 3.1415f + span) aa -= 6.2831853f;
+                const bool hov = rad > r2 && rad < r3 && aa > a0 && aa < a1;
+                if (hov) hoverItem = items[i].id;
+                bool on = false;
+                if (items[i].id >= 20 && items[i].id < 20 + CM_COUNT) on = (g_camMode == items[i].id - 20);
+                sector(r2, r3, a0, a1, on ? IM_COL32(40, 130, 90, 230) : hov ? IM_COL32(80, 80, 110, 240) : IM_COL32(35, 35, 48, 225));
+                label(items[i].label, (r2 + r3) * 0.5f, (a0 + a1) * 0.5f, IM_COL32(245, 245, 245, 255));
+            }
+        }
+        if (IsMouseClicked(0)) {
+            if (rad < r0) g_radialWin->IsOpen = false;
+            else if (hoverItem >= 0) { const int id = hoverItem; g_radialWin->IsOpen = false; g_radCat = -1; SKSE::GetTaskInterface()->AddTask([id] { DoRadial(id); }); }
+            else if (hoverCat >= 0) g_radCat = (g_radCat == hoverCat) ? -1 : hoverCat;
+        }
+        if (IsKeyPressed(ImGuiKey_Escape, false)) g_radialWin->IsOpen = false;
+    }
+    void __stdcall RenderTimeline() {
+        using namespace ImGuiMCP;
+        if (!g_timeWin) return;
+        auto io = GetIO();
+        if (io) { SetNextWindowPos(ImVec2(20.f, io->DisplaySize.y - 330.f), ImGuiCond_FirstUseEver); SetNextWindowSize(ImVec2(760.f, 310.f), ImGuiCond_FirstUseEver); }
+        bool open = true;
+        if (!Begin("Director Mode: Editor timeline", &open)) { End(); if (!open) g_timeWin->IsOpen = false; return; }
+        const double len = Duration();
+        Text("%s   time %.1f / %.1f s   speed %.2fx   %s", g_play.load() ? (g_paused.load() ? "PAUSED" : "PLAYING") : "stopped", g_pos.load(), len, g_speed, g_busy.load() ? "(travelling)" : "");
+        if (len > 0) {
+            float p = (float)g_pos.load();
+            SetNextItemWidth(720.f);
+            if (SliderFloat("##scrub", &p, 0.f, (float)len, "%.1f s")) g_pos = p;
+            if (!g_play.load()) { if (Button("Play from camera")) SKSE::GetTaskInterface()->AddTask([] { Start(); }); }
+            else {
+                if (Button(g_paused.load() ? "Resume" : "Pause")) g_paused = !g_paused.load();
+                SameLine(); if (Button("Stop")) SKSE::GetTaskInterface()->AddTask([] { Stop(); });
+            }
+            SameLine(); if (Button("-5 s")) g_pos = std::max(0.0, g_pos.load() - 5.0);
+            SameLine(); if (Button("+5 s")) g_pos = std::min(len, g_pos.load() + 5.0);
+            SameLine(); if (Button("0.25x")) g_speed = 0.25f;
+            SameLine(); if (Button("0.5x")) g_speed = 0.5f;
+            SameLine(); if (Button("1x")) g_speed = 1.f;
+            SameLine(); if (Button("2x")) g_speed = 2.f;
+            SameLine(); if (Button("4x")) g_speed = 4.f;
+        } else Text("Load a recording in the Playback panel first.");
+        Text(" ");
+        Combo("Camera", &g_camMode, "Recorded camera\0Free fly (engine free camera)\0First person\0Behind (locked)\0Behind (lag)\0Side left\0Side right\0Face cam\0");
+        if (g_camMode >= CM_FIRST) {
+            if (g_camMode == CM_FACE) SliderFloat("Distance from face", &g_rigFace, 30.f, 300.f, "%.0f");
+            else if (g_camMode != CM_FIRST) SliderFloat("Distance", &g_rigDist, 40.f, 800.f, "%.0f");
+            if (g_camMode != CM_FIRST && g_camMode != CM_FACE) SliderFloat("Camera height", &g_rigHeight, -50.f, 350.f, "%.0f");
+            SliderFloat("Aim height (face 150, chest 125, hips 95, feet 10)", &g_rigAim, 0.f, 200.f, "%.0f");
+            SliderFloat("Orbit around her (degrees)", &g_rigOrbit, -180.f, 180.f, "%.0f");
+            if (g_camMode == CM_LAG) SliderFloat("Lag time (s)", &g_rigLag, 0.05f, 2.f, "%.2f");
+            if (Button("Face")) g_rigAim = 150.f; SameLine(); if (Button("Chest")) g_rigAim = 125.f; SameLine(); if (Button("Hips")) g_rigAim = 95.f; SameLine(); if (Button("Feet")) g_rigAim = 10.f;
+        }
+        if (g_camMode == CM_FREE) Text("Free fly: move with the game's free camera keys. Press Shift+R for the menu.");
+        Text(" ");
+        if (Button("Add bookmark here")) g_marks.push_back((float)g_pos.load());
+        for (std::size_t i = 0; i < g_marks.size(); i++) {
+            SameLine(); char lb[32]; std::snprintf(lb, sizeof lb, "%.1fs##m%d", g_marks[i], (int)i);
+            if (Button(lb)) g_pos = g_marks[i];
+        }
+        if (!g_marks.empty()) { SameLine(); if (Button("Clear bookmarks")) g_marks.clear(); }
+        if (Button("Close timeline")) g_timeWin->IsOpen = false;
+        End();
+        if (!open) g_timeWin->IsOpen = false;
+    }
+    bool __stdcall OnRadialKey(RE::InputEvent* ev) {
+        for (auto e = ev; e; e = e->next) {
+            if (e->eventType != RE::INPUT_EVENT_TYPE::kButton) continue;
+            auto b = e->AsButtonEvent(); if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || !b->IsDown()) continue;
+            if (b->GetIDCode() == 19 && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {   // Shift+R
+                if (g_radialWin) { g_radCat = -1; g_radialWin->IsOpen = !g_radialWin->IsOpen.load(); }
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.23 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.24 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1289,7 +1529,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.23 loaded");
+    Log("Director Mode: Editor 0.24 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -1308,6 +1548,11 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
             if (SKSEMenuFramework::IsInstalled()) {
                 SKSEMenuFramework::SetSection("Director Mode: Editor");
                 SKSEMenuFramework::AddSectionItem("Playback", RenderPanel);
+                g_radialWin = SKSEMenuFramework::AddWindow(RenderRadial, true);
+                g_timeWin = SKSEMenuFramework::AddWindow(RenderTimeline, true);
+                SKSEMenuFramework::AddInputEvent(OnRadialKey);
+                EvSet("DirectorMode_RadialOwner", true);
+                Log("Radial menu (Shift+R) and timeline window registered");
             }
         }
     });

@@ -725,6 +725,19 @@ namespace {
         }
     }
 
+    void StandInDiag() {   // every 3 s while playing: is the copy there, loaded, visible, where?
+        std::string o;
+        if (auto r = g_standIn.get()) {
+            auto* a = r->As<RE::Actor>(); auto* n3 = a ? a->Get3D() : nullptr;
+            o += std::format("clone: 3D={} hiddenFlag={} disabled={} pos {:.0f},{:.0f},{:.0f}", n3 != nullptr, n3 && n3->GetFlags().all(RE::NiAVObject::Flag::kHidden), r->IsDisabled(), r->GetPositionX(), r->GetPositionY(), r->GetPositionZ());
+        } else o += "clone: none";
+        int loaded = 0, hid = 0;
+        for (auto& c : g_crowd) if (auto r = c.h.get()) if (auto* n3 = r->Get3D()) { loaded++; if (n3->GetFlags().all(RE::NiAVObject::Flag::kHidden)) hid++; }
+        o += std::format("; crowd {} (3D loaded {}, hiddenFlag {})", g_crowd.size(), loaded, hid);
+        if (auto pc = RE::PlayerCharacter::GetSingleton()) { auto* n3 = pc->Get3D(); o += std::format("; player 3D={} hiddenFlag={} pos {:.0f},{:.0f},{:.0f}", n3 != nullptr, n3 && n3->GetFlags().all(RE::NiAVObject::Flag::kHidden), pc->GetPositionX(), pc->GetPositionY(), pc->GetPositionZ()); }
+        Log("Diag: " + o);
+    }
+
     RE::TESForm* FormFromQ(const std::string& q) {
         const auto bar = q.find('|'); if (bar == std::string::npos || bar == 0) return nullptr;
         const auto local = (RE::FormID)std::strtoul(q.c_str() + bar + 1, nullptr, 16);
@@ -1031,6 +1044,7 @@ namespace {
         Log(std::format("NPCs frozen (AI switched off until playback ends): {}", n));
     }
     // After playback the camera could only turn a limited amount: bring the camera angles back into range.
+    float g_zoomT = -1, g_zoomC = -1;
     void FixCameraAngles(const char* when) {
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
         const float two = 6.2831853f;
@@ -1039,7 +1053,9 @@ namespace {
         float tt = 0, tc = 0, fx = 0, fy = 0;
         if (auto* tps = skyrim_cast<RE::ThirdPersonState*>(pc->cameraStates[RE::CameraState::kThirdPerson].get())) {
             tt = tps->targetYaw; tc = tps->currentYaw; fx = tps->freeRotation.x; fy = tps->freeRotation.y;
-            if (after) { tps->targetYaw = wrap(tt); tps->currentYaw = wrap(tc); }
+            Log(std::format("Camera zoom {}: target {:.3f} current {:.3f} saved {:.3f} pitchZoom {:.3f}", when, tps->targetZoomOffset, tps->currentZoomOffset, tps->savedZoomOffset, tps->pitchZoomOffset));
+            if (!after) { g_zoomT = tps->targetZoomOffset; g_zoomC = tps->currentZoomOffset; }
+            if (after) { tps->targetYaw = wrap(tt); tps->currentYaw = wrap(tc); if (g_zoomT >= 0) { tps->targetZoomOffset = g_zoomT; tps->currentZoomOffset = g_zoomC; } }
         }
         Log(std::format("Camera angles {}: player camera yaw {:.2f}, third person target {:.2f} current {:.2f} free {:.2f},{:.2f}", when, pc->yaw, tt, tc, fx, fy));
         if (after) pc->yaw = wrap(pc->yaw);
@@ -1063,6 +1079,11 @@ namespace {
     // ---- the real player is parked out of the way while a recording plays (her stand-in plays her part)
     bool EvIsSet(const char* name);
     void EvSet(const char* name, bool on);
+    void HidePlayerModel(bool hide) {   // third person, first person and the current model: the engine shows her again by itself, so this runs every tick
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
+        for (auto* n3 : { pc->Get3D(), pc->Get3D(false), pc->Get3D(true) })
+            if (n3) { if (hide) n3->GetFlags().set(RE::NiAVObject::Flag::kHidden); else n3->GetFlags().reset(RE::NiAVObject::Flag::kHidden); }
+    }
     std::atomic<bool> g_parkPlayer{ true };
     struct Parked { bool on = false; RE::NiPoint3 home{}; RE::FormID cell = 0; float grav = 0.f; } g_parked;
     fs::path ParkFile() { return EdDir() / "parked.txt"; }
@@ -1070,15 +1091,14 @@ namespace {
         if (!g_parkPlayer.load() || g_parked.on) return;
         auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
         g_parked.home = pc->GetPosition();
-        SetHidden(pc, true);
+        HidePlayerModel(true);
         g_parked.on = true;
         Log("Your character's model is hidden until playback ends (she stays where she is)");
     }
     void UnparkPlayer() {   // game thread
         if (!g_parked.on) return;
         g_parked.on = false;
-        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
-        SetHidden(pc, false);
+        HidePlayerModel(false);
         Log("Your character's model is shown again");
     }
     void RecoverParked() {   // after a crash, quit or load: if a save was made while she was parked, bring her home
@@ -1109,8 +1129,10 @@ namespace {
             bool dying = false; for (auto& d : g_dying) if (d.h.get().get() == a.get()) dying = true;
             if (dying) continue;
             if (a->IsPlayerTeammate() || a->IsSummoned() || a->IsCommandedActor()) continue;
-            auto* b = a->GetActorBase(); if (!b || !orig.count(b->GetFormID())) continue;
-            if (!wide && a->IsAIEnabled()) continue;
+            auto* b = a->GetActorBase(); if (!b) continue;
+            const bool uniq = b->IsUnique();   // a named NPC never has a second copy of itself in the world
+            if (!orig.count(b->GetFormID()) && !uniq) continue;
+            if (!wide && !uniq && a->IsAIEnabled()) continue;
             const char* nm = a->GetDisplayFullName();
             Log(std::format("NPC copy removed ({}): {} {:X}", why, nm ? nm : "?", a->GetFormID()));
             a->Disable(); a->SetDelete(true); n++;
@@ -1347,9 +1369,9 @@ namespace {
         static double dbg = 0; if (NowSec() - dbg > 2.0) { dbg = NowSec(); Log(std::format("Fly: pos {:.0f},{:.0f},{:.0f} yaw {:.2f} pitch {:.2f} radialOpen={} timelineOpen={} focused={} W={} mouseSeen={}", g_fpos[0], g_fpos[1], g_fpos[2], g_fyaw, g_fpitch, uiR, uiT, foc, KeyDown('W'), g_mouseSeen.load())); }
         if (foc && !uiR) {
             const bool shiftHeld = KeyDown(VK_SHIFT);   // like Photo Mode: the mouse only steers the camera while Shift is held
-            if (!uiT && shiftHeld) { g_fyaw += dx * 0.0022; g_fpitch -= dy * 0.0022; }
-            if (KeyDown(VK_LEFT)) g_fyaw -= 1.6 * dt; if (KeyDown(VK_RIGHT)) g_fyaw += 1.6 * dt;
-            if (KeyDown(VK_UP)) g_fpitch += 1.2 * dt; if (KeyDown(VK_DOWN)) g_fpitch -= 1.2 * dt;
+            if (shiftHeld) { g_fyaw += dx * 0.0022; g_fpitch -= dy * 0.0022; }
+            if (KeyDown(VK_LEFT) || KeyDown('J')) g_fyaw -= 1.6 * dt; if (KeyDown(VK_RIGHT) || KeyDown('L')) g_fyaw += 1.6 * dt;
+            if (KeyDown(VK_UP) || KeyDown('I')) g_fpitch += 1.2 * dt; if (KeyDown(VK_DOWN) || KeyDown('K')) g_fpitch -= 1.2 * dt;
             g_fpitch = std::max(-1.5, std::min(1.5, g_fpitch));
             const double cp = std::cos(g_fpitch), sy = std::sin(g_fyaw), cy = std::cos(g_fyaw);
             const double f[3] = { sy * cp, cy * cp, std::sin(g_fpitch) }, r[3] = { cy, -sy, 0 };
@@ -1361,7 +1383,7 @@ namespace {
             if (KeyDown('A')) for (int i = 0; i < 3; i++) mv[i] -= r[i];
             if (KeyDown('E') || KeyDown(VK_SPACE)) mv[2] += 1;
             if (KeyDown('Q') || KeyDown('C')) mv[2] -= 1;
-            if (shiftHeld && !uiT) { if (KeyDown(VK_LBUTTON)) mv[2] += 1; if (KeyDown(VK_RBUTTON)) mv[2] -= 1; }   // Shift + left / right mouse button = up / down
+            if (shiftHeld) { if (KeyDown(VK_LBUTTON)) mv[2] += 1; if (KeyDown(VK_RBUTTON)) mv[2] -= 1; }   // Shift + left / right mouse button = up / down
             for (int i = 0; i < 3; i++) g_fpos[i] += mv[i] * sp;
         }
         const double cp = std::cos(g_fpitch);
@@ -1388,6 +1410,7 @@ namespace {
                 Log(std::format("Seek: {:.1f}s -> {:.1f}s", g_lastPosSeen, g_pos.load()));
             }
             g_lastPosSeen = g_pos.load();
+            { static double dg = 0; if (NowSec() - dg > 3.0) { dg = NowSec(); StandInDiag(); } }
             if (auto pc = RE::PlayerCamera::GetSingleton(); pc && pc->cameraRoot) {
                 auto* root = pc->cameraRoot.get();
                 RE::NiPoint3 rp; RE::NiMatrix3 rr; bool rig = false;
@@ -1399,7 +1422,7 @@ namespace {
                 g_lastFwd[0] = root->local.rotate.entry[0][1]; g_lastFwd[1] = root->local.rotate.entry[1][1]; g_lastFwd[2] = root->local.rotate.entry[2][1];
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
-            { static int parkTick = 0; if (g_parked.on && ++parkTick % 10 == 0) if (auto pcr = RE::PlayerCharacter::GetSingleton()) SetHidden(pcr, true); }
+            if (g_parked.on) HidePlayerModel(true);
             if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); }
             ++g_ticks;
             if (now - g_lastDiag > 2.0) {
@@ -1502,6 +1525,22 @@ namespace {
         }
         if (IsKeyPressed(ImGuiKey_Escape, false)) g_radialWin->IsOpen = false;
     }
+    void RescanKeep() {   // rescan, keeping the folder and recording that are picked
+        const std::string f = (!g_folders.empty() && g_folderSel < (int)g_folders.size()) ? g_folders[g_folderSel] : std::string();
+        const std::string n = (!g_shown.empty() && g_sel < (int)g_shown.size()) ? g_recs[g_shown[g_sel]].name : std::string();
+        Rescan();
+        for (int i = 0; i < (int)g_folders.size(); i++) if (g_folders[i] == f) { g_folderSel = i; ShowFolder(); break; }
+        for (int k = 0; k < (int)g_shown.size(); k++) if (g_recs[g_shown[k]].name == n) { g_sel = k; break; }
+    }
+    bool DeleteRecFolder(const std::string& folder) {
+        if (folder.empty() || folder.find("..") != std::string::npos) return false;
+        std::error_code ec;
+        const auto root = fs::weakly_canonical(RecDir(), ec); const auto tgt = fs::weakly_canonical(RecDir() / folder, ec);
+        if (ec || tgt == root || tgt.string().rfind(root.string(), 0) != 0 || !fs::is_directory(tgt, ec)) return false;
+        const auto n = fs::remove_all(tgt, ec);
+        Log(std::format("Recording folder deleted: {} ({} files/folders)", folder, (unsigned long long)n));
+        return !ec;
+    }
     void __stdcall RenderTimeline() {
         using namespace ImGuiMCP;
         if (!g_timeWin) return;
@@ -1509,6 +1548,12 @@ namespace {
         if (io) { SetNextWindowPos(ImVec2(20.f, io->DisplaySize.y - 330.f), ImGuiCond_FirstUseEver); SetNextWindowSize(ImVec2(760.f, 400.f), ImGuiCond_FirstUseEver); }
         bool open = true;
         if (!Begin("Director Mode: Editor timeline", &open)) { End(); if (!open) g_timeWin->IsOpen = false; return; }
+        {
+            static double lastScan = 0;
+            if (!g_play.load() && !g_loading.load() && NowSec() - lastScan > 5.0) { lastScan = NowSec(); RescanKeep(); }
+            if (Button("Refresh list")) { lastScan = NowSec(); RescanKeep(); }
+            SameLine(); Text("(the lists also refresh by themselves every few seconds)");
+        }
         if (!g_recs.empty() && !g_folders.empty()) {
             auto label = [](const std::string& f) { return f.empty() ? std::string("(top level)") : f; };
             SetNextItemWidth(220.f);
@@ -1526,6 +1571,16 @@ namespace {
             if (!g_shown.empty() && !g_loading.load() && !g_play.load() && Button("Load")) {
                 auto& r = g_recs[g_shown[g_sel]]; auto pth = RecDir() / r.folder / r.name;
                 std::thread([pth] { LoadFile(pth); }).detach();
+            }
+            static std::string delArm;
+            if (!g_folders[g_folderSel].empty() && !g_play.load() && !g_loading.load()) {
+                const std::string fol = g_folders[g_folderSel];
+                if (delArm != fol) { if (Button("Delete this recording folder...")) delArm = fol; }
+                else {
+                    Text("Really delete the folder '%s' and everything in it?", fol.c_str());
+                    if (Button("Yes, delete it")) { DeleteRecFolder(fol); delArm.clear(); g_folderSel = 0; Rescan(); }
+                    SameLine(); if (Button("Cancel")) delArm.clear();
+                }
             }
         }
         const double len = Duration();
@@ -1558,7 +1613,7 @@ namespace {
             if (g_camMode == CM_LAG) SliderFloat("Lag time (s)", &g_rigLag, 0.05f, 2.f, "%.2f");
             if (Button("Face")) g_rigAim = 150.f; SameLine(); if (Button("Chest")) g_rigAim = 125.f; SameLine(); if (Button("Hips")) g_rigAim = 95.f; SameLine(); if (Button("Feet")) g_rigAim = 10.f;
         }
-        if (g_camMode == CM_FREE) { SliderFloat("Fly speed", &g_flySpeed, 50.f, 3000.f, "%.0f"); Text("Free fly: hold Shift and move the mouse to look (the mouse stays a normal mouse otherwise); Shift + left / right mouse button = up / down; W A S D move, E / Space up, Q / C down, Ctrl = fast, arrow keys also turn. Shift+R opens the menu."); }
+        if (g_camMode == CM_FREE) { SliderFloat("Fly speed", &g_flySpeed, 50.f, 3000.f, "%.0f"); Text("Free fly: hold Shift and move the mouse to look (the mouse stays a normal mouse otherwise); Shift + left / right mouse button = up / down; W A S D move, E / Space up, Q / C down, Ctrl = fast, arrow keys or I J K L also turn. Shift+R opens the menu."); }
         Text(" ");
         if (Button("Add bookmark here")) g_marks.push_back((float)g_pos.load());
         for (std::size_t i = 0; i < g_marks.size(); i++) {
@@ -1589,7 +1644,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.25.1 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.25.2 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1674,7 +1729,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.25.1 loaded");
+    Log("Director Mode: Editor 0.25.2 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -1689,6 +1744,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
         }
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             EvSet("DirectorMode_PlaybackActive", false);
+            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.25.2\n"; }
             Rescan();
             LoadStart();
             if (SKSEMenuFramework::IsInstalled()) {

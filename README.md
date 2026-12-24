@@ -2,7 +2,7 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.25)
+## Existing features (as of 0.25.2)
 - Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
 - Timeline window (0.24): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
 - Camera system, step 1 (0.24, fixed in 0.25): recorded camera, free fly, first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track. Camera axes are fixed (forward +Y, up +Z, checked against a real recording).
@@ -31,6 +31,14 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.25.2
+- Free fly: Shift + mouse look and Shift + mouse buttons now work with the timeline window open (it was blocking them); I J K L also turn the camera besides the arrow keys.
+- Real character hiding: her model is now hidden on every tick on all of her 3D roots (the engine was showing her again between the old, slower refreshes).
+- Timeline window: "Refresh list" button and automatic refresh every few seconds (new recordings appear without opening the SKSE menu); "Delete this recording folder..." with a confirmation step (only inside the recordings folder).
+- NPC copy cleanup (normal) now also removes runtime copies of unique (named) NPCs even when the original is not loaded or the copy's AI is on.
+- Writes `SKSE\DirectorMode_Editor\version.txt` so Recorder build 30+ names new recordings `Recorder_build_30_Editor_<version>_rec_<date>`.
+- Diagnostics: "Diag:" log line every 3 s while playing (clone and crowd: 3D loaded, hidden flag, position; player model state) and "Camera zoom before/after" lines; the third-person zoom is put back after playback.
 
 ### 0.25
 - Fix: camera presets aimed at the floor. The automatic axis measuring picked the wrong axes from a recording where the camera sat close to her; the axes are now fixed to the engine's real ones (forward +Y, up +Z), checked on real camera data.

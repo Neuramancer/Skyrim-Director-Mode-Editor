@@ -1346,13 +1346,14 @@ namespace {
         const bool foc = GameFocused();
         static double dbg = 0; if (NowSec() - dbg > 2.0) { dbg = NowSec(); Log(std::format("Fly: pos {:.0f},{:.0f},{:.0f} yaw {:.2f} pitch {:.2f} radialOpen={} timelineOpen={} focused={} W={} mouseSeen={}", g_fpos[0], g_fpos[1], g_fpos[2], g_fyaw, g_fpitch, uiR, uiT, foc, KeyDown('W'), g_mouseSeen.load())); }
         if (foc && !uiR) {
-            if (!uiT) { g_fyaw += dx * 0.0022; g_fpitch -= dy * 0.0022; }
+            const bool shiftHeld = KeyDown(VK_SHIFT);   // like Photo Mode: the mouse only steers the camera while Shift is held
+            if (!uiT && shiftHeld) { g_fyaw += dx * 0.0022; g_fpitch -= dy * 0.0022; }
             if (KeyDown(VK_LEFT)) g_fyaw -= 1.6 * dt; if (KeyDown(VK_RIGHT)) g_fyaw += 1.6 * dt;
             if (KeyDown(VK_UP)) g_fpitch += 1.2 * dt; if (KeyDown(VK_DOWN)) g_fpitch -= 1.2 * dt;
             g_fpitch = std::max(-1.5, std::min(1.5, g_fpitch));
             const double cp = std::cos(g_fpitch), sy = std::sin(g_fyaw), cy = std::cos(g_fyaw);
             const double f[3] = { sy * cp, cy * cp, std::sin(g_fpitch) }, r[3] = { cy, -sy, 0 };
-            const double sp = g_flySpeed * (KeyDown(VK_SHIFT) ? 3.0 : 1.0) * dt;
+            const double sp = g_flySpeed * (KeyDown(VK_CONTROL) ? 3.0 : 1.0) * dt;
             double mv[3] = { 0, 0, 0 };
             if (KeyDown('W')) for (int i = 0; i < 3; i++) mv[i] += f[i];
             if (KeyDown('S')) for (int i = 0; i < 3; i++) mv[i] -= f[i];
@@ -1360,6 +1361,7 @@ namespace {
             if (KeyDown('A')) for (int i = 0; i < 3; i++) mv[i] -= r[i];
             if (KeyDown('E') || KeyDown(VK_SPACE)) mv[2] += 1;
             if (KeyDown('Q') || KeyDown('C')) mv[2] -= 1;
+            if (shiftHeld && !uiT) { if (KeyDown(VK_LBUTTON)) mv[2] += 1; if (KeyDown(VK_RBUTTON)) mv[2] -= 1; }   // Shift + left / right mouse button = up / down
             for (int i = 0; i < 3; i++) g_fpos[i] += mv[i] * sp;
         }
         const double cp = std::cos(g_fpitch);
@@ -1556,7 +1558,7 @@ namespace {
             if (g_camMode == CM_LAG) SliderFloat("Lag time (s)", &g_rigLag, 0.05f, 2.f, "%.2f");
             if (Button("Face")) g_rigAim = 150.f; SameLine(); if (Button("Chest")) g_rigAim = 125.f; SameLine(); if (Button("Hips")) g_rigAim = 95.f; SameLine(); if (Button("Feet")) g_rigAim = 10.f;
         }
-        if (g_camMode == CM_FREE) { SliderFloat("Fly speed", &g_flySpeed, 50.f, 3000.f, "%.0f"); Text("Free fly: mouse looks, W A S D move, E / Space up, Q / C down, Shift = fast, arrow keys also turn. Shift+R opens the menu."); }
+        if (g_camMode == CM_FREE) { SliderFloat("Fly speed", &g_flySpeed, 50.f, 3000.f, "%.0f"); Text("Free fly: hold Shift and move the mouse to look (the mouse stays a normal mouse otherwise); Shift + left / right mouse button = up / down; W A S D move, E / Space up, Q / C down, Ctrl = fast, arrow keys also turn. Shift+R opens the menu."); }
         Text(" ");
         if (Button("Add bookmark here")) g_marks.push_back((float)g_pos.load());
         for (std::size_t i = 0; i < g_marks.size(); i++) {

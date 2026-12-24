@@ -1066,27 +1066,20 @@ namespace {
     std::atomic<bool> g_parkPlayer{ true };
     struct Parked { bool on = false; RE::NiPoint3 home{}; RE::FormID cell = 0; float grav = 0.f; } g_parked;
     fs::path ParkFile() { return EdDir() / "parked.txt"; }
-    void ParkPlayer() {   // game thread
+    void ParkPlayer() {   // game thread: she stays where she is (the world is loaded around her) but her model is hidden
         if (!g_parkPlayer.load() || g_parked.on) return;
-        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc || !pc->GetParentCell()) return;
-        g_parked.home = pc->GetPosition(); g_parked.cell = pc->GetParentCell()->GetFormID(); g_parked.grav = 0.f;
-        { std::ofstream f(ParkFile(), std::ios::trunc); f << std::hex << g_parked.cell << std::dec << " " << g_parked.home.x << " " << g_parked.home.y << " " << g_parked.home.z << "\n"; }
-        if (auto cc = pc->GetCharController()) { g_parked.grav = cc->gravity; cc->gravity = 0.f; }
-        pc->SetPosition(RE::NiPoint3{ g_parked.home.x, g_parked.home.y, g_parked.home.z + 3000.f }, true);
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
+        g_parked.home = pc->GetPosition();
         SetHidden(pc, true);
         g_parked.on = true;
-        Log(std::format("Your character is parked {:.0f} units above ({:.0f},{:.0f},{:.0f}) and hidden until playback ends", 3000.f, g_parked.home.x, g_parked.home.y, g_parked.home.z));
+        Log("Your character's model is hidden until playback ends (she stays where she is)");
     }
     void UnparkPlayer() {   // game thread
         if (!g_parked.on) return;
         g_parked.on = false;
         auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
-        const bool sameCell = pc->GetParentCell() && pc->GetParentCell()->GetFormID() == g_parked.cell;
-        if (sameCell) pc->SetPosition(g_parked.home, true);
-        if (auto cc = pc->GetCharController()) { cc->gravity = g_parked.grav > 0.f ? g_parked.grav : 1.f; cc->fallStartHeight = g_parked.home.z; cc->fallTime = 0.f; }
         SetHidden(pc, false);
-        std::error_code ec; fs::remove(ParkFile(), ec);
-        Log(sameCell ? "Your character is back where she was parked from" : "Your character was in another place when playback ended: not moved");
+        Log("Your character's model is shown again");
     }
     void RecoverParked() {   // after a crash, quit or load: if a save was made while she was parked, bring her home
         std::ifstream f(ParkFile()); if (!f) return;
@@ -1338,7 +1331,7 @@ namespace {
 
     // Free fly: our own fly camera (mouse look, WASD), so it can start from wherever the camera was and not from a stale engine position.
     bool g_flyInit = false; double g_fpos[3] = { 0, 0, 0 }, g_fyaw = 0, g_fpitch = 0; float g_flySpeed = 500.f;
-    std::atomic<int> g_mdx{ 0 }, g_mdy{ 0 };
+    std::atomic<int> g_mdx{ 0 }, g_mdy{ 0 }, g_mouseSeen{ 0 };
     double g_lastP[3] = { 0, 0, 0 }, g_lastFwd[3] = { 0, 1, 0 };
     bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
     bool GameFocused() { DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid); return pid == GetCurrentProcessId(); }
@@ -1349,9 +1342,11 @@ namespace {
             g_flyInit = true; g_mdx = 0; g_mdy = 0;
         }
         const int dx = g_mdx.exchange(0), dy = g_mdy.exchange(0);
-        const bool ui = (g_radialWin && g_radialWin->IsOpen.load()) || (g_timeWin && g_timeWin->IsOpen.load());
-        if (GameFocused() && !ui) {
-            g_fyaw += dx * 0.0022; g_fpitch -= dy * 0.0022;
+        const bool uiR = g_radialWin && g_radialWin->IsOpen.load(), uiT = g_timeWin && g_timeWin->IsOpen.load();
+        const bool foc = GameFocused();
+        static double dbg = 0; if (NowSec() - dbg > 2.0) { dbg = NowSec(); Log(std::format("Fly: pos {:.0f},{:.0f},{:.0f} yaw {:.2f} pitch {:.2f} radialOpen={} timelineOpen={} focused={} W={} mouseSeen={}", g_fpos[0], g_fpos[1], g_fpos[2], g_fyaw, g_fpitch, uiR, uiT, foc, KeyDown('W'), g_mouseSeen.load())); }
+        if (foc && !uiR) {
+            if (!uiT) { g_fyaw += dx * 0.0022; g_fpitch -= dy * 0.0022; }
             if (KeyDown(VK_LEFT)) g_fyaw -= 1.6 * dt; if (KeyDown(VK_RIGHT)) g_fyaw += 1.6 * dt;
             if (KeyDown(VK_UP)) g_fpitch += 1.2 * dt; if (KeyDown(VK_DOWN)) g_fpitch -= 1.2 * dt;
             g_fpitch = std::max(-1.5, std::min(1.5, g_fpitch));
@@ -1402,7 +1397,7 @@ namespace {
                 g_lastFwd[0] = root->local.rotate.entry[0][1]; g_lastFwd[1] = root->local.rotate.entry[1][1]; g_lastFwd[2] = root->local.rotate.entry[2][1];
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
-            { static int parkTick = 0; if (g_parked.on && ++parkTick % 45 == 0) if (auto pcr = RE::PlayerCharacter::GetSingleton()) SetHidden(pcr, true); }
+            { static int parkTick = 0; if (g_parked.on && ++parkTick % 10 == 0) if (auto pcr = RE::PlayerCharacter::GetSingleton()) SetHidden(pcr, true); }
             if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); }
             ++g_ticks;
             if (now - g_lastDiag > 2.0) {
@@ -1576,7 +1571,7 @@ namespace {
     bool __stdcall OnRadialKey(RE::InputEvent* ev) {
         for (auto e = ev; e; e = e->next) {
             if (e->eventType == RE::INPUT_EVENT_TYPE::kMouseMove) {
-                if (g_play.load() && g_camMode == CM_FREE) { auto m = static_cast<RE::MouseMoveEvent*>(e); g_mdx += m->mouseInputX; g_mdy += m->mouseInputY; }
+                if (g_play.load() && g_camMode == CM_FREE) { auto m = static_cast<RE::MouseMoveEvent*>(e); g_mdx += m->mouseInputX; g_mdy += m->mouseInputY; g_mouseSeen++; }
                 continue;
             }
             if (e->eventType != RE::INPUT_EVENT_TYPE::kButton) continue;
@@ -1592,7 +1587,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.25 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.25.1 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1677,7 +1672,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.25 loaded");
+    Log("Director Mode: Editor 0.25.1 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))

@@ -7,7 +7,7 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Timeline window (0.24): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
 - Camera system, step 1 (0.24, fixed in 0.25): recorded camera, free fly, first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track. Camera axes are fixed (forward +Y, up +Z, checked against a real recording).
 - Free fly (0.25): our own fly camera that starts from the current view. Mouse looks, W A S D move, E/Space up, Q/C down, Shift fast, arrow keys also turn, speed slider.
-- Your real character is parked (0.25): during playback she is moved 3000 units straight up, hidden and weightless, then put back (also at zone changes and when playback ends). If the game is saved or quits meanwhile, `parked.txt` brings her home at the next load. Checkbox in the panel turns it off.
+- Your real character is hidden during playback (0.25.1): her model is hidden and shown again when playback ends or the zone changes. She is NOT moved (0.25 moved her away, which stopped the world loading around the scene). Checkbox in the panel turns it off.
 - NPC copy cleanup (0.25): finds runtime-made copies of NPCs whose original is loaded and removes them (normal = AI off like our stand-ins; wide = any copy, skipping followers, summons and commanded actors). Radial menu Tools ring and two buttons in the panel; also runs when a save loads and at playback start.
 - Seeking (0.25): scrubbing resynchronises the crowd at once (stand-ins come back immediately, nobody is blocked by the old 8 s retire wait).
 - Timeline window has a folder drop-down, a recording drop-down and a Load button (0.25).
@@ -37,7 +37,8 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Fix: free fly did nothing (the engine's free camera update was switched off during playback). Replaced by our own fly camera (mouse and keys), starting where the camera was.
 - Fix: recording could not start after a playback ("stopping playback" loop): the playback flag is now cleared when playback stops and at game start (and the Recorder build 30 ignores a stale flag).
 - Fix: scrubbing back and forth now resynchronises the crowd immediately.
-- New: real character parked out of sight during playback and put back afterwards.
+- New: real character hidden during playback and shown afterwards (0.25.1: not moved, because moving her broke actor loading).
+- 0.25.1: free fly keys now work with the timeline window open; the log prints a "Fly:" status line every 2 s while free fly is on (position, windows open, focus, key and mouse seen).
 - New: NPC copy cleanup (radial menu, panel, and automatic at load and playback start).
 - New: folder and recording drop-downs and a Load button in the timeline window.
 

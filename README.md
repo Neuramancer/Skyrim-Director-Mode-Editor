@@ -6,7 +6,7 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
 - Timeline window (0.24): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
 - Camera system, step 1 (0.24, fixed in 0.25): recorded camera, free fly, first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track. Camera axes are fixed (forward +Y, up +Z, checked against a real recording).
-- Free fly (0.25): our own fly camera that starts from the current view. Hold Shift and move the mouse to look (the mouse is a normal mouse otherwise, as in Photo Mode); Shift + left/right mouse button = up/down; W A S D move, E/Space up, Q/C down, Ctrl fast, arrow keys also turn, speed slider.
+- Free fly (0.25): our own fly camera that starts from the current view. Hold Shift and move the mouse to look (the mouse is a normal mouse otherwise, as in Photo Mode); Shift + left mouse button = up, Shift + right mouse button = down; W A S D move; speed slider. No other keys are used (keys are scarce in the modlist).
 - Your real character is hidden during playback (0.25.1): her model is hidden and shown again when playback ends or the zone changes. She is NOT moved (0.25 moved her away, which stopped the world loading around the scene). Checkbox in the panel turns it off.
 - NPC copy cleanup (0.25): finds runtime-made copies of NPCs whose original is loaded and removes them (normal = AI off like our stand-ins; wide = any copy, skipping followers, summons and commanded actors). Radial menu Tools ring and two buttons in the panel; also runs when a save loads and at playback start.
 - Seeking (0.25): scrubbing resynchronises the crowd at once (stand-ins come back immediately, nobody is blocked by the old 8 s retire wait).
@@ -33,7 +33,7 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 ## Version history
 
 ### 0.25.2
-- Free fly: Shift + mouse look and Shift + mouse buttons now work with the timeline window open (it was blocking them); I J K L also turn the camera besides the arrow keys.
+- Free fly: Shift + mouse look and Shift + mouse buttons now work with the timeline window open (it was blocking them). Only Shift, the two mouse buttons and W A S D are used; arrow keys, I J K L, E, Space, Q, C and Ctrl are not used.
 - Real character hiding: her model is now hidden on every tick on all of her 3D roots (the engine was showing her again between the old, slower refreshes).
 - Timeline window: "Refresh list" button and automatic refresh every few seconds (new recordings appear without opening the SKSE menu); "Delete this recording folder..." with a confirmation step (only inside the recordings folder).
 - NPC copy cleanup (normal) now also removes runtime copies of unique (named) NPCs even when the original is not loaded or the copy's AI is on.

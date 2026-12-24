@@ -1370,19 +1370,15 @@ namespace {
         if (foc && !uiR) {
             const bool shiftHeld = KeyDown(VK_SHIFT);   // like Photo Mode: the mouse only steers the camera while Shift is held
             if (shiftHeld) { g_fyaw += dx * 0.0022; g_fpitch -= dy * 0.0022; }
-            if (KeyDown(VK_LEFT) || KeyDown('J')) g_fyaw -= 1.6 * dt; if (KeyDown(VK_RIGHT) || KeyDown('L')) g_fyaw += 1.6 * dt;
-            if (KeyDown(VK_UP) || KeyDown('I')) g_fpitch += 1.2 * dt; if (KeyDown(VK_DOWN) || KeyDown('K')) g_fpitch -= 1.2 * dt;
             g_fpitch = std::max(-1.5, std::min(1.5, g_fpitch));
             const double cp = std::cos(g_fpitch), sy = std::sin(g_fyaw), cy = std::cos(g_fyaw);
             const double f[3] = { sy * cp, cy * cp, std::sin(g_fpitch) }, r[3] = { cy, -sy, 0 };
-            const double sp = g_flySpeed * (KeyDown(VK_CONTROL) ? 3.0 : 1.0) * dt;
+            const double sp = g_flySpeed * 1.0 * dt;
             double mv[3] = { 0, 0, 0 };
             if (KeyDown('W')) for (int i = 0; i < 3; i++) mv[i] += f[i];
             if (KeyDown('S')) for (int i = 0; i < 3; i++) mv[i] -= f[i];
             if (KeyDown('D')) for (int i = 0; i < 3; i++) mv[i] += r[i];
             if (KeyDown('A')) for (int i = 0; i < 3; i++) mv[i] -= r[i];
-            if (KeyDown('E') || KeyDown(VK_SPACE)) mv[2] += 1;
-            if (KeyDown('Q') || KeyDown('C')) mv[2] -= 1;
             if (shiftHeld) { if (KeyDown(VK_LBUTTON)) mv[2] += 1; if (KeyDown(VK_RBUTTON)) mv[2] -= 1; }   // Shift + left / right mouse button = up / down
             for (int i = 0; i < 3; i++) g_fpos[i] += mv[i] * sp;
         }
@@ -1613,7 +1609,7 @@ namespace {
             if (g_camMode == CM_LAG) SliderFloat("Lag time (s)", &g_rigLag, 0.05f, 2.f, "%.2f");
             if (Button("Face")) g_rigAim = 150.f; SameLine(); if (Button("Chest")) g_rigAim = 125.f; SameLine(); if (Button("Hips")) g_rigAim = 95.f; SameLine(); if (Button("Feet")) g_rigAim = 10.f;
         }
-        if (g_camMode == CM_FREE) { SliderFloat("Fly speed", &g_flySpeed, 50.f, 3000.f, "%.0f"); Text("Free fly: hold Shift and move the mouse to look (the mouse stays a normal mouse otherwise); Shift + left / right mouse button = up / down; W A S D move, E / Space up, Q / C down, Ctrl = fast, arrow keys or I J K L also turn. Shift+R opens the menu."); }
+        if (g_camMode == CM_FREE) { SliderFloat("Fly speed", &g_flySpeed, 50.f, 3000.f, "%.0f"); Text("Free fly: hold Shift and move the mouse to look (the mouse stays a normal mouse otherwise); Shift + left mouse button = up, Shift + right mouse button = down; W A S D move. No other keys are used."); }
         Text(" ");
         if (Button("Add bookmark here")) g_marks.push_back((float)g_pos.load());
         for (std::size_t i = 0; i < g_marks.size(); i++) {

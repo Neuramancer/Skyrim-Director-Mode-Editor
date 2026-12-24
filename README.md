@@ -2,10 +2,15 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.24)
+## Existing features (as of 0.25)
 - Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
 - Timeline window (0.24): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
-- Camera system, step 1 (0.24): recorded camera, free fly (the engine's own free camera), first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track; the camera's forward and up axes are measured from the recording itself (see the log line "Camera axes measured").
+- Camera system, step 1 (0.24, fixed in 0.25): recorded camera, free fly, first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track. Camera axes are fixed (forward +Y, up +Z, checked against a real recording).
+- Free fly (0.25): our own fly camera that starts from the current view. Mouse looks, W A S D move, E/Space up, Q/C down, Shift fast, arrow keys also turn, speed slider.
+- Your real character is parked (0.25): during playback she is moved 3000 units straight up, hidden and weightless, then put back (also at zone changes and when playback ends). If the game is saved or quits meanwhile, `parked.txt` brings her home at the next load. Checkbox in the panel turns it off.
+- NPC copy cleanup (0.25): finds runtime-made copies of NPCs whose original is loaded and removes them (normal = AI off like our stand-ins; wide = any copy, skipping followers, summons and commanded actors). Radial menu Tools ring and two buttons in the panel; also runs when a save loads and at playback start.
+- Seeking (0.25): scrubbing resynchronises the crowd at once (stand-ins come back immediately, nobody is blocked by the old 8 s retire wait).
+- Timeline window has a folder drop-down, a recording drop-down and a Load button (0.25).
 - Recording and playback never run together (0.23): Play stops a running recording first; starting a recording stops a playback (needs Recorder build 28).
 - Bone playback copies rotations only by default (0.23); positions and scale are opt-in ("Also copy bone positions and scale"). Fixes folded spines and stretched skeletons on stand-ins whose body differs from the recorded one.
 - Crowd that follows the action (0.22): every second the Editor brings in recorded actors who have arrived near the camera (summoned NPCs included) and sends away stand-ins whose actor has left. Limit slider: 0 = all (default), up to 200. Each zone change resets the old zone first.
@@ -26,6 +31,15 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.25
+- Fix: camera presets aimed at the floor. The automatic axis measuring picked the wrong axes from a recording where the camera sat close to her; the axes are now fixed to the engine's real ones (forward +Y, up +Z), checked on real camera data.
+- Fix: free fly did nothing (the engine's free camera update was switched off during playback). Replaced by our own fly camera (mouse and keys), starting where the camera was.
+- Fix: recording could not start after a playback ("stopping playback" loop): the playback flag is now cleared when playback stops and at game start (and the Recorder build 30 ignores a stale flag).
+- Fix: scrubbing back and forth now resynchronises the crowd immediately.
+- New: real character parked out of sight during playback and put back afterwards.
+- New: NPC copy cleanup (radial menu, panel, and automatic at load and playback start).
+- New: folder and recording drop-downs and a Load button in the timeline window.
 
 ### 0.24
 - New: radial menu, timeline window, camera rigs (see above). Not yet: rigs saved to a file next to the recording, director cuts, keyframed rigs, focal length/roll/shake (next steps of the camera system).

@@ -586,6 +586,7 @@ namespace {
     std::map<std::uint32_t, double> g_retired;   // id -> when its stand-in was retired (no instant respawn)
     OutfitState g_plOut;
     double g_lastMaint = 0;
+    double g_lastPosSeen = -1, g_seekAt = -100;   // a jump in the playback time (scrubbing) is a "seek": the crowd is re-synchronised
     std::vector<Crowd> g_crowd;
     std::vector<RE::ObjectRefHandle> g_hidden;   // the real actors hidden while their stand-in plays
     std::atomic<bool> g_useCrowd{ true }, g_dress{ true };
@@ -605,6 +606,7 @@ namespace {
     void RegisterSpawn(RE::TESObjectREFR* r);
     void ClearRegistryIfIdle();
     int CleanupLeftovers(const char* why);
+    int CleanupNpcCopies(const char* why, bool wide);
     void RemoveStandIn() {
         std::vector<RE::ObjectRefHandle> hs;
         if (g_standIn.get()) hs.push_back(g_standIn);
@@ -821,6 +823,7 @@ namespace {
                 if (a->GetActorBase() == pb) { a->Disable(); a->SetDelete(true); n++; }
             }
         }
+        n += CleanupNpcCopies(why, false);
         if (!ids.empty() || n) Log(std::format("Cleanup ({}): {} leftover stand-ins removed", why, n));
         std::lock_guard<std::mutex> lk(g_regMx);
         std::error_code ec; if (!g_standIn.get() && g_crowd.empty()) fs::remove(StandFile(), ec);
@@ -878,7 +881,7 @@ namespace {
         }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.d < b.d; });
         int room = g_crowdMax.load() > 0 ? g_crowdMax.load() - (int)g_crowd.size() : 100000;
-        if (!initial && room > 3) room = 3;   // arrivals trickle in, a few per second
+        if (!initial && room > 3 && NowSec() - g_seekAt > 4.0) room = 3;   // arrivals trickle in, a few per second
         if ((int)cands.size() > room) cands.resize(room > 0 ? room : 0);
         int made = 0, hid = 0;
         for (auto& c : cands) {
@@ -918,7 +921,7 @@ namespace {
         {   // retire
             std::vector<std::size_t> gone;
             std::lock_guard<std::mutex> lk(g_mx);
-            if (!g_cam.empty()) {
+            if (!g_cam.empty() && now - g_seekAt > 1.5) {
                 const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
                 for (std::size_t i = 0; i < g_crowd.size(); i++) {
                     auto& c = g_crowd[i]; if (now - c.born < 6.0) continue;
@@ -1057,6 +1060,71 @@ namespace {
         }
     }
 
+    // ---- the real player is parked out of the way while a recording plays (her stand-in plays her part)
+    bool EvIsSet(const char* name);
+    void EvSet(const char* name, bool on);
+    std::atomic<bool> g_parkPlayer{ true };
+    struct Parked { bool on = false; RE::NiPoint3 home{}; RE::FormID cell = 0; float grav = 0.f; } g_parked;
+    fs::path ParkFile() { return EdDir() / "parked.txt"; }
+    void ParkPlayer() {   // game thread
+        if (!g_parkPlayer.load() || g_parked.on) return;
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc || !pc->GetParentCell()) return;
+        g_parked.home = pc->GetPosition(); g_parked.cell = pc->GetParentCell()->GetFormID(); g_parked.grav = 0.f;
+        { std::ofstream f(ParkFile(), std::ios::trunc); f << std::hex << g_parked.cell << std::dec << " " << g_parked.home.x << " " << g_parked.home.y << " " << g_parked.home.z << "\n"; }
+        if (auto cc = pc->GetCharController()) { g_parked.grav = cc->gravity; cc->gravity = 0.f; }
+        pc->SetPosition(RE::NiPoint3{ g_parked.home.x, g_parked.home.y, g_parked.home.z + 3000.f }, true);
+        SetHidden(pc, true);
+        g_parked.on = true;
+        Log(std::format("Your character is parked {:.0f} units above ({:.0f},{:.0f},{:.0f}) and hidden until playback ends", 3000.f, g_parked.home.x, g_parked.home.y, g_parked.home.z));
+    }
+    void UnparkPlayer() {   // game thread
+        if (!g_parked.on) return;
+        g_parked.on = false;
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
+        const bool sameCell = pc->GetParentCell() && pc->GetParentCell()->GetFormID() == g_parked.cell;
+        if (sameCell) pc->SetPosition(g_parked.home, true);
+        if (auto cc = pc->GetCharController()) { cc->gravity = g_parked.grav > 0.f ? g_parked.grav : 1.f; cc->fallStartHeight = g_parked.home.z; cc->fallTime = 0.f; }
+        SetHidden(pc, false);
+        std::error_code ec; fs::remove(ParkFile(), ec);
+        Log(sameCell ? "Your character is back where she was parked from" : "Your character was in another place when playback ended: not moved");
+    }
+    void RecoverParked() {   // after a crash, quit or load: if a save was made while she was parked, bring her home
+        std::ifstream f(ParkFile()); if (!f) return;
+        std::string ln; std::getline(f, ln); f.close();
+        std::error_code ec; fs::remove(ParkFile(), ec);
+        char* e = nullptr; const auto cell = (RE::FormID)std::strtoul(ln.c_str(), &e, 16);
+        float x = 0, y = 0, z = 0; if (std::sscanf(e ? e : "", "%f %f %f", &x, &y, &z) != 3) return;
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc || !pc->GetParentCell()) return;
+        if (pc->GetParentCell()->GetFormID() == cell && pc->GetPositionZ() > z + 1500.f) {
+            pc->SetPosition(RE::NiPoint3{ x, y, z }, true); SetHidden(pc, false);
+            Log("Your character was found parked after a load: moved back");
+        } else SetHidden(pc, false);
+    }
+    // Copies of NPCs that an earlier playback left in the world: runtime-made actors whose original is loaded too.
+    // Normal (wide = false): only copies whose AI is switched off, as our stand-ins are. Wide: any runtime copy of a loaded NPC.
+    int CleanupNpcCopies(const char* why, bool wide) {   // game thread
+        auto pl = RE::ProcessLists::GetSingleton(); auto pc = RE::PlayerCharacter::GetSingleton(); if (!pl || !pc) return 0;
+        std::vector<RE::ActorHandle> hs;
+        for (auto* arr : { &pl->highActorHandles, &pl->middleHighActorHandles, &pl->middleLowActorHandles, &pl->lowActorHandles })
+            hs.insert(hs.end(), arr->begin(), arr->end());
+        std::set<RE::FormID> orig;
+        for (auto& h : hs) { auto a = h.get(); if (!a || a.get() == pc || a->IsDynamicForm()) continue; if (auto* b = a->GetActorBase()) orig.insert(b->GetFormID()); }
+        int n = 0;
+        for (auto& h : hs) {
+            auto a = h.get(); if (!a || a.get() == pc || !a->IsDynamicForm() || a->IsDisabled()) continue;
+            if (g_standIn.get().get() == a.get() || IsCrowd(a.get())) continue;
+            bool dying = false; for (auto& d : g_dying) if (d.h.get().get() == a.get()) dying = true;
+            if (dying) continue;
+            if (a->IsPlayerTeammate() || a->IsSummoned() || a->IsCommandedActor()) continue;
+            auto* b = a->GetActorBase(); if (!b || !orig.count(b->GetFormID())) continue;
+            if (!wide && a->IsAIEnabled()) continue;
+            const char* nm = a->GetDisplayFullName();
+            Log(std::format("NPC copy removed ({}): {} {:X}", why, nm ? nm : "?", a->GetFormID()));
+            a->Disable(); a->SetDelete(true); n++;
+        }
+        if (n) Log(std::format("NPC copies removed ({}): {}", why, n));
+        return n;
+    }
     void BeginCamera() {
         if (g_cam.size() < 2) return;
         auto pc = RE::PlayerCamera::GetSingleton(); if (!pc) return;
@@ -1065,8 +1133,11 @@ namespace {
         pc->SetState(pc->cameraStates[RE::CameraState::kFree].get());   // engine free camera; we overwrite its pose every frame
         g_lastTick = 0; g_lastDiag = 0; g_ticks = 0; g_travelBusy = false; g_play = true;
         if (!g_standBusy.load()) CleanupLeftovers("playback start");
+        g_lastPosSeen = -1;
         SpawnStandIn();
         FreezeNpcs();
+        ParkPlayer();
+        EvSet("DirectorMode_PlaybackActive", true);
         Log("Camera takeover started");
     }
     void ReturnHome() {
@@ -1091,7 +1162,8 @@ namespace {
         if (g_travelBusy.load()) g_cancel = true;
         if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
         Log("Camera released");
-        SKSE::GetTaskInterface()->AddTask([] { RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); });
+        EvSet("DirectorMode_PlaybackActive", false);
+        SKSE::GetTaskInterface()->AddTask([] { UnparkPlayer(); RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); });
         if (g_auto.load()) ReturnHome();
     }
     // Recorder and Editor are separate plugins: they share these named events so only one of them works at a time.
@@ -1165,11 +1237,11 @@ namespace {
         g_travelBusy = true; g_traveled = true; g_cancel = false;
         std::thread([ev] {
             Note("The recording moves to " + (ev.p.interior ? ev.p.cellName : ev.p.wsName) + ": taking you there...");
-            OnGame([] { RemoveStandIn(); RestoreNpcs(); return true; });
+            OnGame([] { UnparkPlayer(); RemoveStandIn(); RestoreNpcs(); return true; });
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             for (int i = 0; i < 100 && g_standBusy.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(200));
             bool ok = TravelTo(ev.p.interior, ev.p.cellEd, ev.p.wsEd, ev.p.cellQ, ev.p.x, ev.p.y, ev.p.z);
-            OnGame([] { SpawnStandIn(); FreezeNpcs(); return true; });
+            OnGame([] { SpawnStandIn(); FreezeNpcs(); ParkPlayer(); return true; });
             Note(ok ? "Arrived, playback continues." : "Zone change not confirmed; playback continues.");
             g_travelBusy = false;
         }).detach();
@@ -1179,6 +1251,8 @@ namespace {
     // =====================================================================================================
     // Camera rigs (step 1 of the in-game editor): the same camera modes as the browser Viewer, driven from the recorded player track
     // =====================================================================================================
+    MENU_WINDOW g_radialWin = nullptr;
+    MENU_WINDOW g_timeWin = nullptr;
     enum { CM_RECORDED, CM_FREE, CM_FIRST, CM_BEHIND, CM_LAG, CM_SIDEL, CM_SIDER, CM_FACE, CM_COUNT };
     int g_camMode = CM_RECORDED;
     float g_rigDist = 220.f, g_rigFace = 90.f, g_rigHeight = 110.f, g_rigAim = 140.f, g_rigOrbit = 0.f, g_rigLag = 0.45f;
@@ -1236,7 +1310,7 @@ namespace {
     bool RigPose(double sec, double dt, RE::NiPoint3& outPos, RE::NiMatrix3& outRot) {
         float v[7]; std::vector<std::array<float, 8>> b;
         if (!SampleTrack(sec, v, b)) return false;
-        if (!g_axisCal) CalibrateAxes();
+        // axes: forward = local +Y, up = local +Z, right = local +X (checked against the real recording; the automatic measuring was unreliable)
         static bool smInit = false; static double sx = 0, sy = 0, sz = 0, syaw = 0;
         double bx = v[0], by = v[1], bz = v[2], yaw = v[5];
         if (g_camMode == CM_LAG) {
@@ -1262,6 +1336,44 @@ namespace {
         return true;
     }
 
+    // Free fly: our own fly camera (mouse look, WASD), so it can start from wherever the camera was and not from a stale engine position.
+    bool g_flyInit = false; double g_fpos[3] = { 0, 0, 0 }, g_fyaw = 0, g_fpitch = 0; float g_flySpeed = 500.f;
+    std::atomic<int> g_mdx{ 0 }, g_mdy{ 0 };
+    double g_lastP[3] = { 0, 0, 0 }, g_lastFwd[3] = { 0, 1, 0 };
+    bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+    bool GameFocused() { DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid); return pid == GetCurrentProcessId(); }
+    bool FlyPose(double dt, RE::NiPoint3& outPos, RE::NiMatrix3& outRot) {
+        if (!g_flyInit) {
+            for (int i = 0; i < 3; i++) g_fpos[i] = g_lastP[i];
+            g_fyaw = std::atan2(g_lastFwd[0], g_lastFwd[1]); g_fpitch = std::asin(std::max(-1.0, std::min(1.0, g_lastFwd[2])));
+            g_flyInit = true; g_mdx = 0; g_mdy = 0;
+        }
+        const int dx = g_mdx.exchange(0), dy = g_mdy.exchange(0);
+        const bool ui = (g_radialWin && g_radialWin->IsOpen.load()) || (g_timeWin && g_timeWin->IsOpen.load());
+        if (GameFocused() && !ui) {
+            g_fyaw += dx * 0.0022; g_fpitch -= dy * 0.0022;
+            if (KeyDown(VK_LEFT)) g_fyaw -= 1.6 * dt; if (KeyDown(VK_RIGHT)) g_fyaw += 1.6 * dt;
+            if (KeyDown(VK_UP)) g_fpitch += 1.2 * dt; if (KeyDown(VK_DOWN)) g_fpitch -= 1.2 * dt;
+            g_fpitch = std::max(-1.5, std::min(1.5, g_fpitch));
+            const double cp = std::cos(g_fpitch), sy = std::sin(g_fyaw), cy = std::cos(g_fyaw);
+            const double f[3] = { sy * cp, cy * cp, std::sin(g_fpitch) }, r[3] = { cy, -sy, 0 };
+            const double sp = g_flySpeed * (KeyDown(VK_SHIFT) ? 3.0 : 1.0) * dt;
+            double mv[3] = { 0, 0, 0 };
+            if (KeyDown('W')) for (int i = 0; i < 3; i++) mv[i] += f[i];
+            if (KeyDown('S')) for (int i = 0; i < 3; i++) mv[i] -= f[i];
+            if (KeyDown('D')) for (int i = 0; i < 3; i++) mv[i] += r[i];
+            if (KeyDown('A')) for (int i = 0; i < 3; i++) mv[i] -= r[i];
+            if (KeyDown('E') || KeyDown(VK_SPACE)) mv[2] += 1;
+            if (KeyDown('Q') || KeyDown('C')) mv[2] -= 1;
+            for (int i = 0; i < 3; i++) g_fpos[i] += mv[i] * sp;
+        }
+        const double cp = std::cos(g_fpitch);
+        const double p[3] = { g_fpos[0], g_fpos[1], g_fpos[2] };
+        const double t[3] = { p[0] + std::sin(g_fyaw) * cp, p[1] + std::cos(g_fyaw) * cp, p[2] + std::sin(g_fpitch) };
+        outPos = RE::NiPoint3{ (float)p[0], (float)p[1], (float)p[2] };
+        outRot = LookMatrix(p, t, false);
+        return true;
+    }
     // Runs on the game thread, inside the engine's own camera update (see the hook below), once per frame.
     void Tick() {
         { static bool lastPlay = false; const bool pl = g_play.load(); if (pl != lastPlay) { lastPlay = pl; EvSet("DirectorMode_PlaybackActive", pl); }
@@ -1274,14 +1386,23 @@ namespace {
             g_lastTick = now;
             float c[7];
             const bool more = Sample(g_pos.load(), c);
-            if (auto pc = RE::PlayerCamera::GetSingleton(); pc && pc->cameraRoot && g_camMode != CM_FREE) {   // free fly: the engine's own free camera keeps control
+            if (g_lastPosSeen >= 0 && std::fabs(g_pos.load() - g_lastPosSeen) > 0.6 + dtTick * g_speed * 2.0) {
+                g_seekAt = NowSec(); g_retired.clear(); g_lastMaint = 0;
+                Log(std::format("Seek: {:.1f}s -> {:.1f}s", g_lastPosSeen, g_pos.load()));
+            }
+            g_lastPosSeen = g_pos.load();
+            if (auto pc = RE::PlayerCamera::GetSingleton(); pc && pc->cameraRoot) {
                 auto* root = pc->cameraRoot.get();
                 RE::NiPoint3 rp; RE::NiMatrix3 rr; bool rig = false;
-                if (g_camMode != CM_RECORDED && !g_travelBusy.load()) rig = RigPose(g_pos.load(), dtTick, rp, rr);
+                if (g_camMode == CM_FREE) rig = FlyPose(dtTick, rp, rr);
+                else { g_flyInit = false; if (g_camMode != CM_RECORDED && !g_travelBusy.load()) rig = RigPose(g_pos.load(), dtTick, rp, rr); }
                 if (rig) { root->local.translate = rp; root->local.rotate = rr; }
                 else { root->local.translate = { c[0], c[1], c[2] }; root->local.rotate = FromQuat(c[3], c[4], c[5], c[6]); }
+                g_lastP[0] = root->local.translate.x; g_lastP[1] = root->local.translate.y; g_lastP[2] = root->local.translate.z;
+                g_lastFwd[0] = root->local.rotate.entry[0][1]; g_lastFwd[1] = root->local.rotate.entry[1][1]; g_lastFwd[2] = root->local.rotate.entry[2][1];
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
+            { static int parkTick = 0; if (g_parked.on && ++parkTick % 45 == 0) if (auto pcr = RE::PlayerCharacter::GetSingleton()) SetHidden(pcr, true); }
             if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); }
             ++g_ticks;
             if (now - g_lastDiag > 2.0) {
@@ -1297,8 +1418,6 @@ namespace {
     // =====================================================================================================
     // Radial menu (Shift+R) and timeline overlay
     // =====================================================================================================
-    MENU_WINDOW g_radialWin = nullptr;
-    MENU_WINDOW g_timeWin = nullptr;
     int g_radCat = -1;
     struct RItem { const char* label; int id; };
     struct RCat { const char* label; std::vector<RItem> items; };
@@ -1307,7 +1426,7 @@ namespace {
             { "Recording", { { "Start / stop", 1 }, { "Marker", 2 }, { "Clear markers", 3 }, { "Skin dump", 4 } } },
             { "Playback", { { "Play / stop", 10 }, { "Pause", 11 }, { "Slower", 12 }, { "Faster", 13 }, { "Timeline", 14 } } },
             { "Camera", { { "Recorded", 20 }, { "Free fly", 21 }, { "First person", 22 }, { "Behind", 23 }, { "Behind lag", 24 }, { "Side left", 25 }, { "Side right", 26 }, { "Face cam", 27 } } },
-            { "Tools", { { "Clean up copies", 30 }, { "Restore NPCs", 31 }, { "Settings panel", 32 } } },
+            { "Tools", { { "Clean up copies", 30 }, { "Clean up NPC copies", 33 }, { "NPC copies (wide)", 34 }, { "Restore NPCs", 31 }, { "Settings panel", 32 } } },
         };
         return cats;
     }
@@ -1324,6 +1443,8 @@ namespace {
         case 13: g_speed = std::min(8.f, g_speed * 2.f); break;
         case 14: if (g_timeWin) g_timeWin->IsOpen = true; break;
         case 30: { const int n = CleanupLeftovers("radial menu"); RE::DebugNotification(std::format("Director Editor: removed {} copies", n).c_str()); break; }
+        case 33: { const int n = CleanupNpcCopies("radial menu", false); RE::DebugNotification(std::format("Director Editor: removed {} NPC copies", n).c_str()); break; }
+        case 34: { const int n = CleanupNpcCopies("radial menu, wide", true); RE::DebugNotification(std::format("Director Editor: removed {} NPC copies (wide)", n).c_str()); break; }
         case 31: RestoreNpcs(); RestoreNpcsFromFile(); break;
         case 32: SKSEMenuFramework::OpenMainMenu(); break;
         default: if (id >= 20 && id < 20 + CM_COUNT) g_camMode = id - 20; break;
@@ -1388,9 +1509,28 @@ namespace {
         using namespace ImGuiMCP;
         if (!g_timeWin) return;
         auto io = GetIO();
-        if (io) { SetNextWindowPos(ImVec2(20.f, io->DisplaySize.y - 330.f), ImGuiCond_FirstUseEver); SetNextWindowSize(ImVec2(760.f, 310.f), ImGuiCond_FirstUseEver); }
+        if (io) { SetNextWindowPos(ImVec2(20.f, io->DisplaySize.y - 330.f), ImGuiCond_FirstUseEver); SetNextWindowSize(ImVec2(760.f, 400.f), ImGuiCond_FirstUseEver); }
         bool open = true;
         if (!Begin("Director Mode: Editor timeline", &open)) { End(); if (!open) g_timeWin->IsOpen = false; return; }
+        if (!g_recs.empty() && !g_folders.empty()) {
+            auto label = [](const std::string& f) { return f.empty() ? std::string("(top level)") : f; };
+            SetNextItemWidth(220.f);
+            if (BeginCombo("##tfolder", label(g_folders[g_folderSel]).c_str())) {
+                for (int i = 0; i < (int)g_folders.size(); i++) if (Selectable(label(g_folders[i]).c_str(), g_folderSel == i)) { g_folderSel = i; ShowFolder(); }
+                EndCombo();
+            }
+            SameLine(); SetNextItemWidth(330.f);
+            const std::string cur = g_shown.empty() ? std::string("(no recordings)") : g_recs[g_shown[g_sel]].name;
+            if (BeginCombo("##trec", cur.c_str())) {
+                for (int k = 0; k < (int)g_shown.size(); k++) if (Selectable(g_recs[g_shown[k]].name.c_str(), g_sel == k)) g_sel = k;
+                EndCombo();
+            }
+            SameLine();
+            if (!g_shown.empty() && !g_loading.load() && !g_play.load() && Button("Load")) {
+                auto& r = g_recs[g_shown[g_sel]]; auto pth = RecDir() / r.folder / r.name;
+                std::thread([pth] { LoadFile(pth); }).detach();
+            }
+        }
         const double len = Duration();
         Text("%s   time %.1f / %.1f s   speed %.2fx   %s", g_play.load() ? (g_paused.load() ? "PAUSED" : "PLAYING") : "stopped", g_pos.load(), len, g_speed, g_busy.load() ? "(travelling)" : "");
         if (len > 0) {
@@ -1421,7 +1561,7 @@ namespace {
             if (g_camMode == CM_LAG) SliderFloat("Lag time (s)", &g_rigLag, 0.05f, 2.f, "%.2f");
             if (Button("Face")) g_rigAim = 150.f; SameLine(); if (Button("Chest")) g_rigAim = 125.f; SameLine(); if (Button("Hips")) g_rigAim = 95.f; SameLine(); if (Button("Feet")) g_rigAim = 10.f;
         }
-        if (g_camMode == CM_FREE) Text("Free fly: move with the game's free camera keys. Press Shift+R for the menu.");
+        if (g_camMode == CM_FREE) { SliderFloat("Fly speed", &g_flySpeed, 50.f, 3000.f, "%.0f"); Text("Free fly: mouse looks, W A S D move, E / Space up, Q / C down, Shift = fast, arrow keys also turn. Shift+R opens the menu."); }
         Text(" ");
         if (Button("Add bookmark here")) g_marks.push_back((float)g_pos.load());
         for (std::size_t i = 0; i < g_marks.size(); i++) {
@@ -1435,6 +1575,10 @@ namespace {
     }
     bool __stdcall OnRadialKey(RE::InputEvent* ev) {
         for (auto e = ev; e; e = e->next) {
+            if (e->eventType == RE::INPUT_EVENT_TYPE::kMouseMove) {
+                if (g_play.load() && g_camMode == CM_FREE) { auto m = static_cast<RE::MouseMoveEvent*>(e); g_mdx += m->mouseInputX; g_mdy += m->mouseInputY; }
+                continue;
+            }
             if (e->eventType != RE::INPUT_EVENT_TYPE::kButton) continue;
             auto b = e->AsButtonEvent(); if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || !b->IsDown()) continue;
             if (b->GetIDCode() == 19 && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {   // Shift+R
@@ -1448,7 +1592,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.24 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.25 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1486,12 +1630,15 @@ namespace {
             bool a = g_auto.load();
             if (Checkbox("Auto-travel: go to the recorded place on Play, return when done", &a)) g_auto = a;
             bool su = g_useStandIn.load(); if (Checkbox("Stand-in: show a copy of your character that follows the recorded path", &su)) g_useStandIn = su;
+            bool pk = g_parkPlayer.load(); if (Checkbox("Park your real character out of sight during playback, and put her back afterwards", &pk)) g_parkPlayer = pk;
             bool fz = g_freezeNpcs.load(); if (Checkbox("Freeze NPCs around you during playback (AI off, back on afterwards)", &fz)) g_freezeNpcs = fz;
             if (fs::exists(FrozenFile()) && !g_play.load() && !g_busy.load()) {
                 Text("Some NPCs may still be frozen from an earlier run (frozen.txt exists).");
                 if (Button("Restore NPCs")) { SKSE::GetTaskInterface()->AddTask([] { RestoreNpcs(); RestoreNpcsFromFile(); }); }
             }
             if (!g_play.load() && !g_busy.load()) {
+                if (Button("Clean up NPC copies (leftover duplicates of NPCs, AI off)")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupNpcCopies("button", false); RE::DebugNotification(std::format("Director Editor: removed {} NPC copies", n).c_str()); });
+                if (Button("Clean up NPC copies (wide: any runtime copy of a loaded NPC)")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupNpcCopies("button, wide", true); RE::DebugNotification(std::format("Director Editor: removed {} NPC copies (wide)", n).c_str()); });
                 if (Button("Debug: clean up duplicate copies of your character around here")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupLeftovers("button"); RE::DebugNotification(std::format("Director Editor: removed {} copies", n).c_str()); });
             }
             bool uc = g_useCrowd.load(); if (Checkbox("Other actors: bring back stand-ins for the recorded NPCs near the action (real ones are hidden meanwhile)", &uc)) g_useCrowd = uc;
@@ -1530,7 +1677,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.24 loaded");
+    Log("Director Mode: Editor 0.25 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -1540,10 +1687,11 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
         if (msg->type == SKSE::MessagingInterface::kPostLoadGame || msg->type == SKSE::MessagingInterface::kNewGame) {
             std::thread([] {   // wait for the world to settle, then remove copies a save may have kept
                 std::this_thread::sleep_for(std::chrono::seconds(4));
-                OnGame([] { CleanupLeftovers("save loaded"); return true; });
+                OnGame([] { RecoverParked(); CleanupLeftovers("save loaded"); return true; });
             }).detach();
         }
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
+            EvSet("DirectorMode_PlaybackActive", false);
             Rescan();
             LoadStart();
             if (SKSEMenuFramework::IsInstalled()) {

@@ -2,7 +2,7 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.25.2)
+## Existing features (as of 0.25.3)
 - Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
 - Timeline window (0.24): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
 - Camera system, step 1 (0.24, fixed in 0.25): recorded camera, free fly, first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track. Camera axes are fixed (forward +Y, up +Z, checked against a real recording).
@@ -31,6 +31,11 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.25.3
+- The timeline window no longer pauses the game (paused actors did not load, undress or move while it was open).
+- Camera rigs (first person, behind, lag, side, face) now aim at the copy's live body (head, chest, hips or root node) so they follow the body during a scene instead of the standing recorded position.
+- Free fly: mouse look with Shift also works while the timeline is open; Shift + wheel up / down = faster / slower fly speed (slider range widened). Still no other keys.
 
 ### 0.25.2
 - Free fly: Shift + mouse look and Shift + mouse buttons now work with the timeline window open (it was blocking them). Only Shift, the two mouse buttons and W A S D are used; arrow keys, I J K L, E, Space, Q, C and Ctrl are not used.

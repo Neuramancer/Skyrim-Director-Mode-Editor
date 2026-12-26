@@ -1328,6 +1328,19 @@ namespace {
         // axes: forward = local +Y, up = local +Z, right = local +X (checked against the real recording; the automatic measuring was unreliable)
         static bool smInit = false; static double sx = 0, sy = 0, sz = 0, syaw = 0;
         double bx = v[0], by = v[1], bz = v[2], yaw = v[5];
+        // Aim at the copy's real, posed body (head / chest / hips / feet), not at the recorded standing position: in a scene the
+        // animation moves the body away from where the actor "stands".
+        if (auto ref = g_standIn.get()) if (auto* r3 = ref->Get3D()) {
+            const char* nm = "NPC Root [Root]"; double nomH = 0;
+            if (g_rigAim >= 140.f) { nm = "NPC Head [Head]"; nomH = 150; }
+            else if (g_rigAim >= 100.f) { nm = "NPC Spine2 [Spn2]"; nomH = 120; }
+            else if (g_rigAim >= 50.f) { nm = "NPC Pelvis [Pelv]"; nomH = 95; }
+            if (g_camMode == CM_FIRST || g_camMode == CM_FACE) { nm = "NPC Head [Head]"; nomH = 150; }
+            if (auto* nd = r3->GetObjectByName(RE::BSFixedString(nm))) {
+                const auto wp = nd->world.translate;
+                bx = wp.x; by = wp.y; bz = wp.z - nomH;   // "feet" level implied by the live node
+            }
+        }
         if (g_camMode == CM_LAG) {
             if (!smInit || std::hypot(bx - sx, by - sy) > 1200.0) { sx = bx; sy = by; sz = bz; syaw = yaw; smInit = true; }
             const double a = 1.0 - std::exp(-dt / std::max(0.05, (double)g_rigLag));
@@ -1363,7 +1376,11 @@ namespace {
             g_fyaw = std::atan2(g_lastFwd[0], g_lastFwd[1]); g_fpitch = std::asin(std::max(-1.0, std::min(1.0, g_lastFwd[2])));
             g_flyInit = true; g_mdx = 0; g_mdy = 0;
         }
-        const int dx = g_mdx.exchange(0), dy = g_mdy.exchange(0);
+        int dx = g_mdx.exchange(0), dy = g_mdy.exchange(0);
+        {   // with the timeline window open the game may not send mouse movement: fall back to how far the mouse pointer moved
+            static POINT lp{ 0, 0 }; static bool lv = false;
+            if (KeyDown(VK_SHIFT)) { POINT pt; if (GetCursorPos(&pt)) { if (lv && dx == 0 && dy == 0) { dx = pt.x - lp.x; dy = pt.y - lp.y; } lp = pt; lv = true; } } else lv = false;
+        }
         const bool uiR = g_radialWin && g_radialWin->IsOpen.load(), uiT = g_timeWin && g_timeWin->IsOpen.load();
         const bool foc = GameFocused();
         static double dbg = 0; if (NowSec() - dbg > 2.0) { dbg = NowSec(); Log(std::format("Fly: pos {:.0f},{:.0f},{:.0f} yaw {:.2f} pitch {:.2f} radialOpen={} timelineOpen={} focused={} W={} mouseSeen={}", g_fpos[0], g_fpos[1], g_fpos[2], g_fyaw, g_fpitch, uiR, uiT, foc, KeyDown('W'), g_mouseSeen.load())); }
@@ -1609,7 +1626,7 @@ namespace {
             if (g_camMode == CM_LAG) SliderFloat("Lag time (s)", &g_rigLag, 0.05f, 2.f, "%.2f");
             if (Button("Face")) g_rigAim = 150.f; SameLine(); if (Button("Chest")) g_rigAim = 125.f; SameLine(); if (Button("Hips")) g_rigAim = 95.f; SameLine(); if (Button("Feet")) g_rigAim = 10.f;
         }
-        if (g_camMode == CM_FREE) { SliderFloat("Fly speed", &g_flySpeed, 50.f, 3000.f, "%.0f"); Text("Free fly: hold Shift and move the mouse to look (the mouse stays a normal mouse otherwise); Shift + left mouse button = up, Shift + right mouse button = down; W A S D move. No other keys are used."); }
+        if (g_camMode == CM_FREE) { SliderFloat("Fly speed", &g_flySpeed, 20.f, 8000.f, "%.0f"); Text("Free fly: hold Shift and move the mouse to look (the mouse stays a normal mouse otherwise); Shift + left mouse button = up, Shift + right mouse button = down; Shift + wheel up / down = faster / slower; W A S D move. No other keys are used."); }
         Text(" ");
         if (Button("Add bookmark here")) g_marks.push_back((float)g_pos.load());
         for (std::size_t i = 0; i < g_marks.size(); i++) {
@@ -1628,7 +1645,14 @@ namespace {
                 continue;
             }
             if (e->eventType != RE::INPUT_EVENT_TYPE::kButton) continue;
-            auto b = e->AsButtonEvent(); if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || !b->IsDown()) continue;
+            auto b = e->AsButtonEvent();
+            if (b && b->GetDevice() == RE::INPUT_DEVICE::kMouse && b->IsDown() && g_play.load() && g_camMode == CM_FREE && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {   // Shift + wheel = fly speed
+                const auto id = b->GetIDCode();
+                if (id == 8) g_flySpeed = std::min(8000.f, g_flySpeed * 1.25f);
+                else if (id == 9) g_flySpeed = std::max(20.f, g_flySpeed / 1.25f);
+                continue;
+            }
+            if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || !b->IsDown()) continue;
             if (b->GetIDCode() == 19 && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {   // Shift+R
                 if (g_radialWin) { g_radCat = -1; g_radialWin->IsOpen = !g_radialWin->IsOpen.load(); }
                 return true;
@@ -1640,7 +1664,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.25.2 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.25.3 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1725,7 +1749,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.25.2 loaded");
+    Log("Director Mode: Editor 0.25.3 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -1740,14 +1764,14 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
         }
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             EvSet("DirectorMode_PlaybackActive", false);
-            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.25.2\n"; }
+            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.25.3\n"; }
             Rescan();
             LoadStart();
             if (SKSEMenuFramework::IsInstalled()) {
                 SKSEMenuFramework::SetSection("Director Mode: Editor");
                 SKSEMenuFramework::AddSectionItem("Playback", RenderPanel);
                 g_radialWin = SKSEMenuFramework::AddWindow(RenderRadial, true);
-                g_timeWin = SKSEMenuFramework::AddWindow(RenderTimeline, true);
+                g_timeWin = SKSEMenuFramework::AddWindow(RenderTimeline, false);   // must not pause the game: paused actors do not load, dress or move
                 SKSEMenuFramework::AddInputEvent(OnRadialKey);
                 EvSet("DirectorMode_RadialOwner", true);
                 Log("Radial menu (Shift+R) and timeline window registered");

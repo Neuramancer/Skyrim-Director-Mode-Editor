@@ -107,6 +107,10 @@ namespace {
     struct ActorInfo { std::uint32_t id = 0; std::string bq, name, race; bool pc = false, dead = false; int sex = -1; std::vector<std::string> worn; std::int64_t lastBoneT = -100000; struct Look { std::int64_t t = 0; std::vector<std::string> worn; }; std::vector<Look> looks; std::vector<ActKey> keys; };
     std::map<std::uint32_t, ActorInfo> g_actors;       // guarded by g_mx
     std::map<std::uint32_t, ActorInfo> g_loadActors;   // filled while a file is read
+    // Scene props (objects that are not actors: tentacles, toys, furniture) written by the Recorder as "propdef" and "prop" lines.
+    struct PropKey { std::int64_t t = 0; float p[3] = {}, q[4] = { 0, 0, 0, 1 }, s = 1; bool hasB = false; std::vector<std::array<float, 8>> b; };
+    struct PropInfo { std::uint32_t id = 0; std::string bq, name; int ft = 0; bool dyn = false; std::vector<std::string> names; std::vector<PropKey> keys; };
+    std::map<std::uint32_t, PropInfo> g_props, g_loadProps;   // g_props guarded by g_mx
     std::map<std::uint32_t, std::vector<std::string>> g_actorBones;   // bone names by actor id (guarded by g_mx)
     long g_boneBudget = 0; std::map<long, int> g_winCount;   // bone keys kept per 10-second window while loading
                                   // how many more bone keys may be kept in memory while loading
@@ -168,8 +172,44 @@ namespace {
     Place* g_loadPlace = nullptr;   // filled while a file is read
 
     // The player's actor event gives her id; her skeleton line gives the bone names (in the order of the "b" rows).
+    std::vector<double> JsonNums(const std::string& l, const char* key) {   // every number inside the array after "key":[ (nested arrays are flattened)
+        std::vector<double> v; auto p = l.find(std::string("\"") + key + "\":["); if (p == std::string::npos) return v;
+        p = l.find('[', p); int depth = 0;
+        for (const char* c = l.c_str() + p; *c; ) {
+            if (*c == '[') { depth++; c++; } else if (*c == ']') { if (--depth == 0) break; c++; }
+            else if (*c == ',' || *c == ' ') c++;
+            else { char* e = nullptr; double d = std::strtod(c, &e); if (e == c) break; v.push_back(d); c = e; }
+        }
+        return v;
+    }
+    void NoteProp(const char* line, std::size_t n) {
+        std::string l(line, n);
+        const auto id = (std::uint32_t)JsonNum(l, "id");
+        auto& pi = g_loadProps[id]; pi.id = id;
+        if (std::strncmp(line, "{\"ev\":\"propdef\"", 17) == 0) {
+            pi.bq = JsonStr(l, "bq"); pi.name = JsonStr(l, "n"); pi.ft = (int)JsonNum(l, "ft"); pi.dyn = JsonNum(l, "dyn") != 0;
+            auto p = l.find("\"names\":["); pi.names.clear();
+            if (p != std::string::npos) {
+                p += 9;
+                while (p < l.size() && l[p] != ']') {
+                    if (l[p] == '"') { ++p; std::string nm; while (p < l.size() && l[p] != '"') { if (l[p] == '\\' && p + 1 < l.size()) ++p; nm += l[p++]; } pi.names.push_back(nm); }
+                    ++p;
+                }
+            }
+            return;
+        }
+        PropKey k; k.t = (std::int64_t)JsonNum(l, "t"); k.s = (float)JsonNum(l, "s");
+        auto pv = JsonNums(l, "p"); auto qv = JsonNums(l, "q");
+        if (pv.size() < 3 || qv.size() < 4) return;
+        for (int i = 0; i < 3; i++) k.p[i] = (float)pv[i];
+        for (int i = 0; i < 4; i++) k.q[i] = (float)qv[i];
+        auto bv = JsonNums(l, "b");
+        if (!bv.empty() && bv.size() % 8 == 0) { k.hasB = true; k.b.resize(bv.size() / 8); for (std::size_t i = 0; i < k.b.size(); i++) for (int q = 0; q < 8; q++) k.b[i][q] = (float)bv[i * 8 + q]; }
+        if (pi.keys.size() < 20000) pi.keys.push_back(std::move(k));
+    }
     void NoteActor(const char* line, std::size_t n) {
         if (n < 20 || line[0] != '{') return;
+        if (std::strncmp(line, "{\"ev\":\"prop", 13) == 0) { NoteProp(line, n); return; }
         if (std::strncmp(line, "{\"ev\":\"actor\"", 13) == 0) {
             std::string l(line, n);
             if (JsonNum(l, "pc") != 0 && !g_loadPlayerId) g_loadPlayerId = (std::uint32_t)JsonNum(l, "id");
@@ -215,12 +255,15 @@ namespace {
             if (!names.empty()) g_loadSkel[sid] = names;
         }
     }
-    void StartTrack() { g_loadActors.clear(); g_winCount.clear(); g_boneBudget = 40000; g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadSkel.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
+    void StartTrack() { g_loadProps.clear(); g_loadActors.clear(); g_winCount.clear(); g_boneBudget = 40000; g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadSkel.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
     void FinishTrack() {
         g_loadTrack = nullptr;
         if (auto it = g_loadSkel.find(g_loadPlayerId ? g_loadPlayerId : 0x14u); it != g_loadSkel.end()) g_loadBones = it->second;
         std::lock_guard<std::mutex> lk(g_mx);
         g_track = std::move(g_loadTrackBuf); g_loadTrackBuf.clear(); g_trackBones = g_loadBones;
+        g_props.clear();
+        for (auto& kv : g_loadProps) if (!kv.second.keys.empty() && kv.second.bq.size() > 2) g_props[kv.first] = std::move(kv.second);
+        g_loadProps.clear();
         g_actors.clear();
         for (auto& kv : g_loadActors) if (kv.second.pc || kv.second.keys.size() >= 2) g_actors[kv.first] = std::move(kv.second);
         g_loadActors.clear(); g_actorBones = g_loadSkel;
@@ -607,12 +650,17 @@ namespace {
     void ClearRegistryIfIdle();
     int CleanupLeftovers(const char* why);
     int CleanupNpcCopies(const char* why, bool wide);
+    struct PropRun { RE::ObjectRefHandle h; std::vector<RE::BSFixedString> keys; double born = 0; };
+    std::map<std::uint32_t, PropRun> g_propRun;   // game thread only
+    std::set<std::uint32_t> g_propBad;
     void RemoveStandIn() {
         std::vector<RE::ObjectRefHandle> hs;
         if (g_standIn.get()) hs.push_back(g_standIn);
         g_standIn.reset();
         for (auto& c : g_crowd) if (c.h.get()) hs.push_back(c.h);
         g_crowd.clear();
+        for (auto& kv : g_propRun) if (kv.second.h.get()) hs.push_back(kv.second.h);
+        g_propRun.clear(); g_propBad.clear();
         for (auto& d : g_dying) if (d.h.get()) hs.push_back(d.h);
         g_dying.clear(); g_retired.clear();
         UnhideReal();
@@ -818,6 +866,7 @@ namespace {
         }
         for (auto& pr : ids) {
             if ((pr.first >> 24) != 0xFF) continue;
+            if (pr.second == 0) { if (auto* pr3 = RE::TESForm::LookupByID<RE::TESObjectREFR>(pr.first)) if (!pr3->As<RE::Actor>() && pr3 != pc) { pr3->Disable(); pr3->SetDelete(true); n++; } continue; }   // a leftover prop
             auto* a = RE::TESForm::LookupByID<RE::Actor>(pr.first);
             if (!a || a == pc || a->IsPlayerRef()) continue;
             auto* b = a->GetActorBase(); if (!b || b->GetFormID() != pr.second) continue;
@@ -993,6 +1042,75 @@ namespace {
             a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] }, true);
             a->SetRotationZ(v[5]);
             if (g_poseBones.load()) PoseBones(a, c.keys, bones);
+        }
+    }
+
+    // Scene props: objects that were spawned (tentacles, toys...) come back as copies of the same base form, moved and posed like the recording.
+    void UpdateProps(double sec) {   // game thread, inside Tick
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
+        struct Work { std::uint32_t id; std::string bq; bool dyn; std::vector<std::string> names; PropKey k; bool active = false; bool haveB = false; std::vector<std::array<float, 8>> b; };
+        std::vector<Work> work;
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            if (g_props.empty() || g_cam.empty()) return;
+            const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
+            for (auto& kv : g_props) {
+                const PropInfo& pi = kv.second;
+                auto it = std::lower_bound(pi.keys.begin(), pi.keys.end(), t, [](const PropKey& k, std::int64_t x) { return k.t < x; });
+                Work w; w.id = kv.first; w.bq = pi.bq; w.dyn = pi.dyn;
+                const bool hasPrev = it != pi.keys.begin(), hasNext = it != pi.keys.end();
+                w.active = (hasNext && it->t - t < 1500) && (hasPrev || it->t - t < 1500);
+                if (hasPrev && t - (it - 1)->t > 1500 && !(hasNext && it->t - t < 300)) w.active = false;
+                if (!w.active && !g_propRun.count(kv.first)) continue;
+                if (hasPrev && hasNext) {
+                    const PropKey& a = *(it - 1); const PropKey& b = *it;
+                    const float u = b.t > a.t ? std::clamp(float(t - a.t) / float(b.t - a.t), 0.f, 1.f) : 0.f;
+                    w.k = a; for (int i = 0; i < 3; i++) w.k.p[i] = a.p[i] + (b.p[i] - a.p[i]) * u;
+                    float dot = 0; for (int i = 0; i < 4; i++) dot += a.q[i] * b.q[i];
+                    const float sg = dot < 0 ? -1.f : 1.f;
+                    for (int i = 0; i < 4; i++) w.k.q[i] = a.q[i] + (b.q[i] * sg - a.q[i]) * u;
+                } else w.k = hasPrev ? *(it - 1) : *it;
+                // newest bone pose at or before now (bones are written less often than positions)
+                for (auto r = it; r != pi.keys.begin() && (t - (r - 1)->t) < 1200; --r) if ((r - 1)->hasB) { w.haveB = true; w.b = (r - 1)->b; break; }
+                w.names = pi.names;
+                work.push_back(std::move(w));
+            }
+        }
+        static double lastSpawn = 0;
+        for (auto& w : work) {
+            auto run = g_propRun.find(w.id);
+            if (!w.active) {
+                if (run != g_propRun.end()) { if (auto r = run->second.h.get()) { r->Disable(); r->SetDelete(true); } g_propRun.erase(run); Log(std::format("Prop {:X} removed", w.id)); }
+                continue;
+            }
+            if (!w.dyn) continue;   // real objects of the world are already there
+            if (run == g_propRun.end()) {
+                if (g_propBad.count(w.id) || NowSec() - lastSpawn < 0.25) continue;
+                lastSpawn = NowSec();
+                auto* f = FormFromQ(w.bq); auto* bo = f ? f->As<RE::TESBoundObject>() : nullptr;
+                if (!bo) { Log("Prop: base form not found: " + w.bq); g_propBad.insert(w.id); continue; }
+                auto ref = pc->PlaceObjectAtMe(bo, false);
+                if (!ref) { Log("Prop: the game would not create " + w.bq); g_propBad.insert(w.id); continue; }
+                RegisterSpawn(ref.get());
+                PropRun pr; pr.h = ref->GetHandle(); pr.born = NowSec();
+                for (auto& nm : w.names) pr.keys.emplace_back(nm.c_str());
+                run = g_propRun.emplace(w.id, std::move(pr)).first;
+                Log(std::format("Prop {:X} spawned from {}", w.id, w.bq));
+            }
+            auto ref = run->second.h.get(); if (!ref) continue;
+            auto* o = ref->Get3D(); if (!o) continue;
+            if (w.haveB) {
+                const std::size_t n = std::min(w.b.size(), run->second.keys.size());
+                for (std::size_t i = 0; i < n; i++) if (auto* nd = o->GetObjectByName(run->second.keys[i])) {
+                    const auto& b = w.b[i];
+                    nd->local.rotate = FromQuat(b[0], b[1], b[2], b[3]); nd->local.translate = { b[4], b[5], b[6] }; nd->local.scale = b[7];
+                }
+            }
+            o->local.translate = { w.k.p[0], w.k.p[1], w.k.p[2] };
+            o->local.rotate = FromQuat(w.k.q[0], w.k.q[1], w.k.q[2], w.k.q[3]);
+            o->local.scale = w.k.s;
+            ref->data.location = { w.k.p[0], w.k.p[1], w.k.p[2] };
+            RE::NiUpdateData ud{}; o->Update(ud);
         }
     }
 
@@ -1436,7 +1554,7 @@ namespace {
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
             if (g_parked.on) HidePlayerModel(true);
-            if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); }
+            if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); UpdateProps(g_pos.load()); }
             ++g_ticks;
             if (now - g_lastDiag > 2.0) {
                 g_lastDiag = now;
@@ -1557,6 +1675,13 @@ namespace {
     void __stdcall RenderTimeline() {
         using namespace ImGuiMCP;
         if (!g_timeWin) return;
+        {   // mouse cursor on while the timeline is open; only while Shift is held in free fly does the mouse go to the camera
+            static double lastPause = 0; static bool pauseOk = false;
+            const bool steer = g_play.load() && g_camMode == CM_FREE && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
+            g_timeWin->BlockUserInput = !steer;
+            if (NowSec() - lastPause > 1.0) { lastPause = NowSec(); pauseOk = SKSEMenuFramework::SetWindowsPauseGame(false);
+                static int n = 0; if (n++ < 3) Log(std::format("Timeline: SetWindowsPauseGame(false) available={}", pauseOk)); }
+        }
         auto io = GetIO();
         if (io) { SetNextWindowPos(ImVec2(20.f, io->DisplaySize.y - 330.f), ImGuiCond_FirstUseEver); SetNextWindowSize(ImVec2(760.f, 400.f), ImGuiCond_FirstUseEver); }
         bool open = true;
@@ -1664,7 +1789,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.25.3 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.26.0 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1749,7 +1874,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.25.3 loaded");
+    Log("Director Mode: Editor 0.26.0 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -1764,14 +1889,14 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
         }
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             EvSet("DirectorMode_PlaybackActive", false);
-            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.25.3\n"; }
+            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.26.0\n"; }
             Rescan();
             LoadStart();
             if (SKSEMenuFramework::IsInstalled()) {
                 SKSEMenuFramework::SetSection("Director Mode: Editor");
                 SKSEMenuFramework::AddSectionItem("Playback", RenderPanel);
                 g_radialWin = SKSEMenuFramework::AddWindow(RenderRadial, true);
-                g_timeWin = SKSEMenuFramework::AddWindow(RenderTimeline, false);   // must not pause the game: paused actors do not load, dress or move
+                g_timeWin = SKSEMenuFramework::AddWindow(RenderTimeline, true);   // blocking window = the mouse cursor is shown; game pausing is switched off separately (see RenderTimeline)
                 SKSEMenuFramework::AddInputEvent(OnRadialKey);
                 EvSet("DirectorMode_RadialOwner", true);
                 Log("Radial menu (Shift+R) and timeline window registered");

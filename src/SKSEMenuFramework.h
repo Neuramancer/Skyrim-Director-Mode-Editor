@@ -266,6 +266,12 @@ namespace SKSEMenuFramework {
         return false;
     }
 
+    inline bool SetWindowsPauseGame(bool pause) {
+        static auto func = Model::Internal::GetFunction<Model::SetWindowsPauseGameFuction>("SetWindowsPauseGame");
+        if (func) { func(pause); return true; }
+        return false;
+    }
+
     inline ImGuiMCP::ImTextureID LoadTexture(std::string texturePath, ImGuiMCP::ImVec2 size = {0, 0}) {
         static auto func = Model::Internal::GetFunction<Model::LoadTextureFuction>("LoadTexture");
         if (func) {

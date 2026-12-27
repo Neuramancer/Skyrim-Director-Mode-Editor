@@ -2,7 +2,7 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.26.0)
+## Existing features (as of 0.27.0)
 - Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
 - Timeline window (0.24): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
 - Camera system, step 1 (0.24, fixed in 0.25): recorded camera, free fly, first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track. Camera axes are fixed (forward +Y, up +Z, checked against a real recording).
@@ -31,6 +31,12 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.27.0
+- Faces and lips (new): the recorded expression, modifier, phoneme and custom face values are written onto the stand-ins every frame (your character and the nearby actors). Checkbox "Play back faces and lips". The log shows "Face: wrote N values" for the first few frames.
+- Genital, mouth and soft-body bones (new): bones with Genital, Penis, Scrot, Vagina, Pussy, Clitor, Anus, Labia, Breast, Butt, Belly, Jaw, Tongue, Lip, Mouth or Teeth in the name now copy position and scale as well as rotation, so penetration alignment and BJ physics from the recording show up. Checkbox "Copy genital, mouth and soft-body bone positions and scale" (on by default).
+- Height correction sliders (new): one for your character, one for the other actors, in game units (+ is up), for scenes where the stand-in sits too low or too high (heels). The 3-second log line now also shows the recorded height.
+- The timeline window is closed when playback starts and reopens after the camera takes over, so scenes initialise properly.
 
 ### 0.26.0 (0.25.4 changes included)
 - Scene props (new): objects that are not actors (tentacles, toys, spawned furniture) recorded by Recorder build 32 as `prop` lines are brought back during playback as copies of the same base form, moved and posed like the recording. Real objects that already exist in the world are not copied.

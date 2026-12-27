@@ -95,7 +95,7 @@ namespace {
     }
 
     // The recorded player: position/angle per sample, plus bones when that sample carried them.
-    struct ActKey { std::int64_t t = 0; float v[7] = {}; bool hasB = false; std::vector<std::array<float, 8>> b; };
+    struct ActKey { std::int64_t t = 0; float v[7] = {}; bool hasB = false; std::vector<std::array<float, 8>> b; bool hasF = false; std::vector<float> f[4]; };
     std::vector<ActKey> g_track;                 // guarded by g_mx
     std::vector<std::string> g_trackBones;       // bone names for the recorded player (guarded by g_mx)
     std::vector<ActKey> g_loadTrackBuf;          // filled while a file is read
@@ -335,6 +335,7 @@ namespace {
                     ActKey k; k.t = t;
                     for (int i = 0; i < 7; i++) k.v[i] = (float)(s.v[i] / SCV[i]);
                     k.hasB = (fl & 1) != 0;
+                    if (fl & 2) { k.hasF = true; for (int g = 0; g < 4; g++) { k.f[g].resize(s.f[g].size()); for (std::size_t i = 0; i < s.f[g].size(); i++) k.f[g][i] = (float)(s.f[g][i] / 1000.0); } }
                     if (k.hasB) {
                         k.b.resize(s.b.size());
                         for (std::size_t i = 0; i < s.b.size(); i++) for (int q = 0; q < 8; q++) k.b[i][q] = (float)(s.b[i][q] / SCB[q]);
@@ -346,6 +347,7 @@ namespace {
                     if (d2 < 4000.0 * 4000.0) {
                         ActKey k; k.t = t;
                         for (int i = 0; i < 7; i++) k.v[i] = (float)(s.v[i] / SCV[i]);
+                        if ((fl & 2) && d2 < 900.0 * 900.0) { k.hasF = true; for (int g = 0; g < 4; g++) { k.f[g].resize(s.f[g].size()); for (std::size_t i = 0; i < s.f[g].size(); i++) k.f[g][i] = (float)(s.f[g][i] / 1000.0); } }
                         auto& ai2 = g_loadActors[id];
                         const long win = (long)(t / 10000);
                         if ((fl & 1) && d2 < 1800.0 * 1800.0 && g_boneBudget > 0 && g_winCount[win] < 1300 && t - ai2.lastBoneT >= 240) {
@@ -614,6 +616,21 @@ namespace {
 
     // ---- stand-in actor: a copy of the player's character that follows the recorded player path
     std::atomic<bool> g_useStandIn{ true }, g_poseBones{ true }, g_fullBones{ false };   // g_fullBones: also copy bone positions and scale (can stretch bodies that differ from the recorded one)
+    // 2 = genital / mouth / soft-body bones: position and scale are copied too (penetration and BJ physics live there)
+    inline bool IsFullBone(const char* c) {
+        if (!c) return false;
+        static const char* k[] = { "Genital", "Penis", "Scrot", "Vagina", "Pussy", "Clitor", "Anus", "Anal", "Labia", "Breast", "Butt", "Belly", "Jaw", "Tongue", "Lip", "Mouth", "Teeth" };
+        for (auto* w : k) if (std::strstr(c, w)) return true;
+        return false;
+    }
+    std::atomic<bool> g_physBones{ true };
+    inline bool KeepTranslate(const RE::BSFixedString& n);
+    inline void ApplyBoneT(RE::NiAVObject* nd, const RE::BSFixedString& name, const std::array<float, 8>& b) {
+        nd->local.rotate = FromQuat(b[0], b[1], b[2], b[3]);
+        const bool full = g_fullBones.load() || (g_physBones.load() && IsFullBone(name.c_str()));
+        if (full || KeepTranslate(name)) nd->local.translate = { b[4], b[5], b[6] };
+        if (full && b[7] > 0.01f && b[7] < 20.f) nd->local.scale = b[7];
+    }
     inline bool KeepTranslate(const RE::BSFixedString& n) { const char* c = n.c_str(); return c && (std::strstr(c, "COM") || std::strstr(c, "Pelvis") || std::strstr(c, "Root")); }
     RE::ObjectRefHandle g_standIn;
     std::vector<RE::BSFixedString> g_boneKeys;   // game thread only
@@ -745,14 +762,52 @@ namespace {
         std::lock_guard<std::mutex> lk(g_mx);
         return SampleKeys(g_track, sec, v, bones);
     }
+    // Face and lips: the recorded expression / modifier / phoneme / custom values, written onto the copy's face data.
+    // The caller holds g_mx.
+    bool SampleFace(const std::vector<ActKey>& tr, double sec, std::vector<float> out[4]) {
+        if (tr.empty() || g_cam.empty()) return false;
+        const std::int64_t t = g_cam.front().t + (std::int64_t)(sec * 1000.0);
+        auto it = std::upper_bound(tr.begin(), tr.end(), t, [](std::int64_t x, const ActKey& k) { return x < k.t; });
+        std::size_t ia = it == tr.begin() ? 0 : (std::size_t)(it - tr.begin()) - 1;
+        std::size_t pj = (std::size_t)-1, nj = (std::size_t)-1;
+        for (std::size_t j = ia + 1, n = 0; j > 0 && n < 40; --j, ++n) if (tr[j - 1].hasF) { pj = j - 1; break; }
+        if (pj == (std::size_t)-1) return false;
+        if (t - tr[pj].t > 1500) return false;
+        for (std::size_t j = pj + 1; j < tr.size() && j < pj + 40; ++j) if (tr[j].hasF) { nj = j; break; }
+        for (int g = 0; g < 4; g++) out[g] = tr[pj].f[g];
+        if (nj != (std::size_t)-1 && tr[nj].t > tr[pj].t && tr[nj].t - tr[pj].t <= 1500 && t >= tr[pj].t) {
+            const float u = std::min(1.f, float(t - tr[pj].t) / float(tr[nj].t - tr[pj].t));
+            for (int g = 0; g < 4; g++) if (tr[nj].f[g].size() == out[g].size()) for (std::size_t i = 0; i < out[g].size(); i++) out[g][i] += (tr[nj].f[g][i] - out[g][i]) * u;
+        }
+        return true;
+    }
+    std::atomic<bool> g_playFace{ true };
+    int g_faceLog = 0;
+    void ApplyFace(RE::Actor* a, const std::vector<float> f[4]) {   // game thread
+        if (!g_playFace.load()) return;
+        auto* fg = a->GetFaceGenAnimationData(); if (!fg) return;
+        RE::BSFaceGenKeyframeMultiple* kf[4] = { &fg->expressionKeyFrame, &fg->modifierKeyFrame, &fg->phenomeKeyFrame, &fg->customKeyFrame };
+        int wrote = 0;
+        for (int g = 0; g < 4; g++) {
+            if (f[g].empty() || !kf[g]->values) continue;
+            const std::size_t n = std::min<std::size_t>(kf[g]->count, f[g].size());
+            for (std::size_t i = 0; i < n; i++) kf[g]->values[i] = f[g][i];
+            wrote += (int)n;
+        }
+        fg->exprOverride = true;
+        if (g_faceLog < 6) { g_faceLog++; Log(std::format("Face: wrote {} values (e{} m{} p{} c{} recorded; copy has e{} m{} p{} c{})", wrote, f[0].size(), f[1].size(), f[2].size(), f[3].size(), kf[0]->count, kf[1]->count, kf[2]->count, kf[3]->count)); }
+    }
+    std::atomic<double> g_lastSec{ 0 };
+    std::atomic<float> g_zOffPl{ 0.f }, g_zOffOth{ 0.f };   // height correction for the copies (heels / scene height), in game units
     void ApplyOutfit(RE::Actor* a, double sec, std::uint32_t id, OutfitState& st);
     void UpdateStandIn(double sec) {   // game thread, inside Tick
         auto ref = g_standIn.get(); if (!ref) return;
         auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) return;
-        float v[7]; std::vector<std::array<float, 8>> bones;
+        float v[7]; std::vector<std::array<float, 8>> bones; g_lastSec = sec;
         if (!SampleTrack(sec, v, bones)) return;
-        a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] }, true);
+        a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] + g_zOffPl.load() }, true);
         a->SetRotationZ(v[5]);
+        { std::vector<float> fc[4]; bool okf; { std::lock_guard<std::mutex> lk(g_mx); okf = SampleFace(g_track, sec, fc); } if (okf) ApplyFace(a, fc); }
         if (g_dress.load() && NowSec() - g_spawnAt.load() > 1.5) ApplyOutfit(a, sec, 0, g_plOut);
         if (g_poseBones.load() && !bones.empty()) {
             if (auto* root = a->Get3D()) {
@@ -761,9 +816,7 @@ namespace {
                 for (std::size_t i = 0; i < n; i++) {
                     if (auto* nd = root->GetObjectByName(g_boneKeys[i])) {
                         const auto& b = bones[i];
-                        nd->local.rotate = FromQuat(b[0], b[1], b[2], b[3]);
-                        if (g_fullBones.load() || KeepTranslate(g_boneKeys[i])) { nd->local.translate = { b[4], b[5], b[6] }; }
-                        if (g_fullBones.load()) nd->local.scale = b[7];
+                        ApplyBoneT(nd, g_boneKeys[i], b);
                         found++;
                     }
                 }
@@ -777,6 +830,7 @@ namespace {
         std::string o;
         if (auto r = g_standIn.get()) {
             auto* a = r->As<RE::Actor>(); auto* n3 = a ? a->Get3D() : nullptr;
+            { float dv[7]; std::vector<std::array<float, 8>> db; if (SampleTrack(g_lastSec.load(), dv, db)) o += std::format("recordedZ {:.1f} offset {:.1f}; ", dv[2], g_zOffPl.load()); }
             o += std::format("clone: 3D={} hiddenFlag={} disabled={} pos {:.0f},{:.0f},{:.0f}", n3 != nullptr, n3 && n3->GetFlags().all(RE::NiAVObject::Flag::kHidden), r->IsDisabled(), r->GetPositionX(), r->GetPositionY(), r->GetPositionZ());
         } else o += "clone: none";
         int loaded = 0, hid = 0;
@@ -1018,9 +1072,7 @@ namespace {
         for (std::size_t i = 0; i < n; i++) {
             if (auto* nd = root->GetObjectByName(keys[i])) {
                 const auto& b = bones[i];
-                nd->local.rotate = FromQuat(b[0], b[1], b[2], b[3]);
-                if (g_fullBones.load() || KeepTranslate(keys[i])) nd->local.translate = { b[4], b[5], b[6] };
-                if (g_fullBones.load()) nd->local.scale = b[7];
+                ApplyBoneT(nd, keys[i], b);
             }
         }
         RE::NiUpdateData ud{}; root->Update(ud);
@@ -1039,8 +1091,9 @@ namespace {
             float v[7]; std::vector<std::array<float, 8>> bones; bool ok;
             { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); ok = it != g_actors.end() && SampleKeys(it->second.keys, sec, v, bones); }
             if (!ok) continue;
-            a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] }, true);
+            a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] + g_zOffOth.load() }, true);
             a->SetRotationZ(v[5]);
+            { std::vector<float> fc[4]; bool okf; { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); okf = it != g_actors.end() && SampleFace(it->second.keys, sec, fc); } if (okf) ApplyFace(a, fc); }
             if (g_poseBones.load()) PoseBones(a, c.keys, bones);
         }
     }
@@ -1272,6 +1325,7 @@ namespace {
         ParkPlayer();
         EvSet("DirectorMode_PlaybackActive", true);
         Log("Camera takeover started");
+        if (g_tlWasOpen) { g_tlWasOpen = false; TimelineShow(true); }
     }
     void ReturnHome() {
         if (!g_traveled.load()) { if (g_saved.valid) ClearStart(); return; }
@@ -1309,8 +1363,11 @@ namespace {
     bool EvIsSet(const char* name) { HANDLE h = SharedEv(name); return h && WaitForSingleObject(h, 0) == WAIT_OBJECT_0; }
     void EvSet(const char* name, bool on) { HANDLE h = SharedEv(name); if (!h) return; if (on) SetEvent(h); else ResetEvent(h); }
     void Start();
+    void TimelineShow(bool on);
+    bool g_tlWasOpen = false;
     void Start() {
         if (g_cam.size() < 2 || g_busy.load()) return;
+        TimelineShow(false);   // the timeline window stops scenes from initialising while it is open: it is closed for the start and reopened after
         if (EvIsSet("DirectorMode_RecordingActive")) {   // a recording is running: ask the Recorder to stop it first, then carry on
             Note("A recording is running: stopping it first...");
             EvSet("DirectorMode_StopRecordingReq", true);
@@ -1386,6 +1443,7 @@ namespace {
     // =====================================================================================================
     MENU_WINDOW g_radialWin = nullptr;
     MENU_WINDOW g_timeWin = nullptr;
+    void TimelineShow(bool on) { if (!g_timeWin) return; if (!on) { if (g_timeWin->IsOpen.load()) g_tlWasOpen = true; g_timeWin->IsOpen = false; } else g_timeWin->IsOpen = true; }
     enum { CM_RECORDED, CM_FREE, CM_FIRST, CM_BEHIND, CM_LAG, CM_SIDEL, CM_SIDER, CM_FACE, CM_COUNT };
     int g_camMode = CM_RECORDED;
     float g_rigDist = 220.f, g_rigFace = 90.f, g_rigHeight = 110.f, g_rigAim = 140.f, g_rigOrbit = 0.f, g_rigLag = 0.45f;
@@ -1789,7 +1847,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.26.0 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.27.0 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1843,6 +1901,10 @@ namespace {
             int cm = g_crowdMax.load(); if (SliderInt("Most other stand-ins at once (0 = all)", &cm, 0, 200)) g_crowdMax = cm;
             { std::lock_guard<std::mutex> lk(g_mx); int na = 0; for (auto& kv : g_actors) if (!kv.second.pc) na++; Text("Other recorded actors with tracks: %d", na); }
             bool pb = g_poseBones.load(); if (Checkbox("Move the stand-in's bones from the recording (experimental)", &pb)) g_poseBones = pb;
+            bool pf = g_playFace.load(); if (Checkbox("Play back faces and lips from the recording", &pf)) g_playFace = pf;
+            bool ph = g_physBones.load(); if (Checkbox("Copy genital, mouth and soft-body bone positions and scale (penetration / BJ physics)", &ph)) g_physBones = ph;
+            { float z1 = g_zOffPl.load(); if (SliderFloat("Height correction: your character (units, +up)", &z1, -30.f, 30.f)) g_zOffPl = z1;
+              float z2 = g_zOffOth.load(); if (SliderFloat("Height correction: other actors (units, +up)", &z2, -30.f, 30.f)) g_zOffOth = z2; }
             bool fb = g_fullBones.load(); if (Checkbox("Also copy bone positions and scale (can stretch bodies; off = rotations only)", &fb)) g_fullBones = fb;
             { std::lock_guard<std::mutex> lk(g_mx); Text("Player track in this recording: %d samples, %d bones", (int)g_track.size(), (int)g_trackBones.size()); }
             if (g_saved.valid) {
@@ -1874,7 +1936,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.26.0 loaded");
+    Log("Director Mode: Editor 0.27.0 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -1889,7 +1951,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
         }
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             EvSet("DirectorMode_PlaybackActive", false);
-            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.26.0\n"; }
+            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.27.0\n"; }
             Rescan();
             LoadStart();
             if (SKSEMenuFramework::IsInstalled()) {

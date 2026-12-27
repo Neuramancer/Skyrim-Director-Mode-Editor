@@ -487,6 +487,8 @@ namespace {
     // The game's free camera moves the view itself every frame (WASD), which fought with our writes.
     // While playback is on we replace that state's Update so ours is the only thing moving the camera.
     void Tick();
+    void TimelineShow(bool on);
+    bool g_tlWasOpen = false;
     using UpdateFn = void (*)(RE::TESCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
     UpdateFn g_origUpdate = nullptr;
     bool g_hooked = false;
@@ -1363,8 +1365,6 @@ namespace {
     bool EvIsSet(const char* name) { HANDLE h = SharedEv(name); return h && WaitForSingleObject(h, 0) == WAIT_OBJECT_0; }
     void EvSet(const char* name, bool on) { HANDLE h = SharedEv(name); if (!h) return; if (on) SetEvent(h); else ResetEvent(h); }
     void Start();
-    void TimelineShow(bool on);
-    bool g_tlWasOpen = false;
     void Start() {
         if (g_cam.size() < 2 || g_busy.load()) return;
         TimelineShow(false);   // the timeline window stops scenes from initialising while it is open: it is closed for the start and reopened after

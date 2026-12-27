@@ -488,7 +488,7 @@ namespace {
     // While playback is on we replace that state's Update so ours is the only thing moving the camera.
     void Tick();
     void TimelineShow(bool on);
-    bool g_tlWasOpen = false;
+    bool g_tlWasOpen = false; double g_tlReopenAt = 0;
     using UpdateFn = void (*)(RE::TESCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
     UpdateFn g_origUpdate = nullptr;
     bool g_hooked = false;
@@ -783,31 +783,45 @@ namespace {
         }
         return true;
     }
-    std::atomic<bool> g_playFace{ true };
+    std::atomic<bool> g_playFace{ true }, g_faceG[4] = { true, true, true, true };
+    std::map<std::uint32_t, std::array<double, 4>> g_faceSum;
     int g_faceLog = 0;
     void ApplyFace(RE::Actor* a, const std::vector<float> f[4]) {   // game thread
         if (!g_playFace.load()) return;
         auto* fg = a->GetFaceGenAnimationData(); if (!fg) return;
         RE::BSFaceGenKeyframeMultiple* kf[4] = { &fg->expressionKeyFrame, &fg->modifierKeyFrame, &fg->phenomeKeyFrame, &fg->customKeyFrame };
         int wrote = 0;
+        auto& last = g_faceSum[a->GetFormID()];
+        for (int g = 0; g < 4; g++) {   // did the engine change what we wrote last frame?
+            if (!kf[g]->values || last[g] == 0.0) continue;
+            double now = 0; for (std::uint32_t i = 0; i < kf[g]->count && i < 64; i++) now += kf[g]->values[i];
+            if (std::fabs(now - last[g]) > 0.05 && g_faceLog < 12) { g_faceLog++; Log(std::format("Face: the game changed group {} of {:X} after we wrote it (sum {:.2f} -> {:.2f})", g, a->GetFormID(), last[g], now)); }
+        }
         for (int g = 0; g < 4; g++) {
-            if (f[g].empty() || !kf[g]->values) continue;
+            last[g] = 0.0;
+            if (!g_faceG[g].load() || f[g].empty() || !kf[g]->values) continue;
             const std::size_t n = std::min<std::size_t>(kf[g]->count, f[g].size());
             for (std::size_t i = 0; i < n; i++) kf[g]->values[i] = f[g][i];
             wrote += (int)n;
+            double sm = 0; for (std::uint32_t i = 0; i < kf[g]->count && i < 64; i++) sm += kf[g]->values[i]; last[g] = sm == 0.0 ? 1e-9 : sm;
         }
         fg->exprOverride = true;
         if (g_faceLog < 6) { g_faceLog++; Log(std::format("Face: wrote {} values (e{} m{} p{} c{} recorded; copy has e{} m{} p{} c{})", wrote, f[0].size(), f[1].size(), f[2].size(), f[3].size(), kf[0]->count, kf[1]->count, kf[2]->count, kf[3]->count)); }
     }
     std::atomic<double> g_lastSec{ 0 };
     std::atomic<float> g_zOffPl{ 0.f }, g_zOffOth{ 0.f };   // height correction for the copies (heels / scene height), in game units
+    // Automatic corrections per stand-in (key 0 = your character): x, y, z in game units, added to the recorded position.
+    std::map<std::uint32_t, std::array<float, 3>> g_adj;   // game thread only
+    std::atomic<bool> g_contactOn{ true }, g_canalOn{ true };
+    std::atomic<float> g_canalMax{ 20.f };
+    inline std::array<float, 3> AdjOf(std::uint32_t id) { auto it = g_adj.find(id); return it == g_adj.end() ? std::array<float, 3>{ 0, 0, 0 } : it->second; }
     void ApplyOutfit(RE::Actor* a, double sec, std::uint32_t id, OutfitState& st);
     void UpdateStandIn(double sec) {   // game thread, inside Tick
         auto ref = g_standIn.get(); if (!ref) return;
         auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) return;
         float v[7]; std::vector<std::array<float, 8>> bones; g_lastSec = sec;
         if (!SampleTrack(sec, v, bones)) return;
-        a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] + g_zOffPl.load() }, true);
+        { const auto ad = AdjOf(0); a->SetPosition(RE::NiPoint3{ v[0] + ad[0], v[1] + ad[1], v[2] + g_zOffPl.load() + ad[2] }, true); }
         a->SetRotationZ(v[5]);
         { std::vector<float> fc[4]; bool okf; { std::lock_guard<std::mutex> lk(g_mx); okf = SampleFace(g_track, sec, fc); } if (okf) ApplyFace(a, fc); }
         if (g_dress.load() && NowSec() - g_spawnAt.load() > 1.5) ApplyOutfit(a, sec, 0, g_plOut);
@@ -882,9 +896,13 @@ namespace {
             auto* f = FormFromQ(q); auto* bo = f ? f->As<RE::TESBoundObject>() : nullptr;
             if (bo) { em->UnequipObject(a, bo, nullptr, 1, nullptr, false, true, false, true); ch++; }
         }
+        for (int pass = 0; pass < 2; pass++)   // footwear last: the heel fix only works when the shoes are equipped after everything else
         for (auto& q : now) if (!st.eq.count(q)) {
             auto* f = FormFromQ(q); auto* bo = f ? f->As<RE::TESBoundObject>() : nullptr;
             if (!bo) continue;
+            auto* ar = bo->As<RE::TESObjectARMO>();
+            const bool shoe = ar && ar->HasPartOf(RE::BGSBipedObjectForm::BipedObjectSlot::kFeet);
+            if ((pass == 1) != shoe) continue;
             if (!st.added.count(q)) { a->AddObjectToContainer(bo, nullptr, 1, nullptr); st.added.insert(q); }
             em->EquipObject(a, bo, nullptr, 1, nullptr, false, true, false, true); ch++;
         }
@@ -1093,10 +1111,205 @@ namespace {
             float v[7]; std::vector<std::array<float, 8>> bones; bool ok;
             { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); ok = it != g_actors.end() && SampleKeys(it->second.keys, sec, v, bones); }
             if (!ok) continue;
-            a->SetPosition(RE::NiPoint3{ v[0], v[1], v[2] + g_zOffOth.load() }, true);
+            { const auto ad = AdjOf(c.id); a->SetPosition(RE::NiPoint3{ v[0] + ad[0], v[1] + ad[1], v[2] + g_zOffOth.load() + ad[2] }, true); }
             a->SetRotationZ(v[5]);
             { std::vector<float> fc[4]; bool okf; { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); okf = it != g_actors.end() && SampleFace(it->second.keys, sec, fc); } if (okf) ApplyFace(a, fc); }
             if (g_poseBones.load()) PoseBones(a, c.keys, bones);
+        }
+    }
+
+    // ================= Scene solver: stay on the surface, and line the canals up =================
+    // 1) Contact: every stand-in is nudged (up or down, gently) until its lowest body part rests on the surface under it (floor, bed, cliff).
+    //    Nothing pokes through, nothing floats, whatever SexLab or the heel fix did to the height.
+    // 2) Canals: the orifice paths from the PPA override configs (mouth, vagina, anus) are rebuilt on the live skeleton; the partner is nudged so that
+    //    the tip of his penis lies on the path (sideways; height comes from the contact step; depth along the path is left to the recorded thrusting).
+    bool DownRay(RE::TESObjectCELL* cell, const RE::NiPoint3& from, float down, float& hitZ) {
+        auto* w = cell ? cell->GetbhkWorld() : nullptr; if (!w) return false;
+        auto* flt = RE::bhkCollisionFilter::GetSingleton(); if (!flt) return false;
+        const float sc = RE::bhkWorld::GetWorldScale();
+        RE::bhkPickData pd;
+        pd.rayInput.from = RE::hkVector4(from * sc);
+        pd.rayInput.to = RE::hkVector4((from + RE::NiPoint3{ 0.f, 0.f, -down }) * sc);
+        pd.rayInput.filterInfo = (flt->GetNewSystemGroup() << 16) | static_cast<std::uint32_t>(RE::COL_LAYER::kLOS);
+        if (!w->PickObject(pd) || !pd.rayOutput.HasHit()) return false;
+        hitZ = from.z - down * pd.rayOutput.hitFraction;
+        return true;
+    }
+    struct ContactNode { const char* name; float r; };
+    const ContactNode kContact[] = {
+        { "NPC L Foot [Lft ]", 6.f }, { "NPC R Foot [Rft ]", 6.f }, { "NPC L Toe0 [LToe]", 2.5f }, { "NPC R Toe0 [RToe]", 2.5f },
+        { "NPC L Calf [LClf]", 7.f }, { "NPC R Calf [RClf]", 7.f }, { "NPC L Thigh [LThg]", 9.f }, { "NPC R Thigh [RThg]", 9.f },
+        { "NPC Pelvis [Pelv]", 11.f }, { "NPC Spine [Spn0]", 10.f }, { "NPC Spine1 [Spn1]", 10.f }, { "NPC Spine2 [Spn2]", 10.f },
+        { "NPC Head [Head]", 9.f }, { "NPC L Hand [LHnd]", 3.f }, { "NPC R Hand [RHnd]", 3.f },
+        { "NPC L Forearm [LLar]", 4.f }, { "NPC R Forearm [RLar]", 4.f } };
+    std::atomic<float> g_contactMargin{ 0.f };
+    int g_solveLog = 0;
+    // Remaining height error of the actor (+ = sunk into the surface, - = floating). 999 = unknown.
+    float MeasureContact(RE::Actor* a, RE::TESObjectCELL* cell) {
+        auto* root = a->Get3D(); if (!root) return 999.f;
+        float maxDepth = -999.f, minGap = 999.f; int used = 0;
+        for (auto& cn : kContact) {
+            auto* nd = root->GetObjectByName(cn.name); if (!nd) continue;
+            const RE::NiPoint3 p = nd->world.translate;
+            float hz;
+            if (!DownRay(cell, RE::NiPoint3{ p.x, p.y, p.z + 50.f }, 50.f + 140.f, hz)) continue;
+            const float bottom = p.z - cn.r - g_contactMargin.load();
+            maxDepth = std::max(maxDepth, hz - bottom);
+            minGap = std::min(minGap, bottom - hz);
+            used++;
+        }
+        if (!used) return 999.f;
+        if (maxDepth > 0.4f) return maxDepth;
+        if (minGap < 25.f && minGap > 0.4f) return -minGap;
+        return 0.f;
+    }
+    struct CanalWp { float off[3] = {}; std::string anchor; };
+    struct Canal { std::string name, anchor; float off[3] = {}; std::vector<CanalWp> wps; };
+    struct CanalCfg { std::string key; std::vector<Canal> canals; };
+    std::vector<CanalCfg> g_cfgs; bool g_cfgsLoaded = false;
+    std::string NormBq(const std::string& q) {   // "Skyrim.esm|0x000007" or "Skyrim.esm|7" -> "skyrim.esm|7"
+        const auto bar = q.find('|'); if (bar == std::string::npos) return {};
+        std::string pl = q.substr(0, bar), id = q.substr(bar + 1);
+        for (auto& c : pl) c = (char)std::tolower((unsigned char)c);
+        if (id.size() > 2 && id[0] == '0' && (id[1] == 'x' || id[1] == 'X')) id = id.substr(2);
+        while (id.size() > 1 && id[0] == '0') id.erase(0, 1);
+        for (auto& c : id) c = (char)std::toupper((unsigned char)c);
+        return pl + "|" + id;
+    }
+    bool ParseVec3(const std::string& v, float o[3]) {
+        const auto a = v.find('['); const auto b = v.find(']'); if (a == std::string::npos || b == std::string::npos) return false;
+        return std::sscanf(v.c_str() + a + 1, "%f , %f , %f", &o[0], &o[1], &o[2]) == 3;
+    }
+    std::string TomlStr(const std::string& v) { const auto a = v.find('"'); const auto b = v.rfind('"'); return (a == std::string::npos || b <= a) ? std::string() : v.substr(a + 1, b - a - 1); }
+    void LoadCanalConfigs() {
+        g_cfgsLoaded = true; g_cfgs.clear();
+        std::error_code ec; fs::path dir = fs::path("Data") / "SKSE" / "Plugins" / "ppa-override-configs";
+        if (!fs::exists(dir, ec)) { Log("Canals: no ppa-override-configs folder found (Data\\SKSE\\Plugins\\ppa-override-configs)"); return; }
+        for (auto& e : fs::directory_iterator(dir, ec)) {
+            if (e.path().extension() != ".toml") continue;
+            std::ifstream f(e.path()); std::string ln; CanalCfg cfg; int curIdx = -1, wpIdx = -1; bool inPos = false;
+            while (std::getline(f, ln)) {
+                while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' ')) ln.pop_back();
+                std::size_t i = 0; while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) i++; ln = ln.substr(i);
+                if (ln.empty() || ln[0] == '#') continue;
+                if (ln[0] == '[') {
+                    const bool dbl = ln.size() > 1 && ln[1] == '[';
+                    std::string h = ln.substr(dbl ? 2 : 1); h = h.substr(0, h.find(']'));
+                    const auto dot = h.find('.'); const std::string head = h.substr(0, dot);
+                    wpIdx = -1; inPos = false;
+                    if (head == "Vagina" || head == "Mouth" || head == "Anus") {
+                        if (dot == std::string::npos) { cfg.canals.push_back(Canal{}); curIdx = (int)cfg.canals.size() - 1; cfg.canals[curIdx].name = head; }
+                        else if (curIdx >= 0) {
+                            if (dbl && h.find("DepthWaypoints") != std::string::npos) { cfg.canals[curIdx].wps.push_back(CanalWp{}); wpIdx = (int)cfg.canals[curIdx].wps.size() - 1; }
+                            else if (h.find("Position") != std::string::npos) inPos = true;
+                        }
+                    } else curIdx = -1;
+                    continue;
+                }
+                const auto eq = ln.find('='); if (eq == std::string::npos) continue;
+                std::string k = ln.substr(0, eq), v = ln.substr(eq + 1);
+                while (!k.empty() && k.back() == ' ') k.pop_back();
+                while (!v.empty() && v[0] == ' ') v.erase(0, 1);
+                if (curIdx < 0 && k == "BaseID") { cfg.key = NormBq(TomlStr(v)); continue; }
+                if (curIdx < 0) continue;
+                Canal& cn = cfg.canals[curIdx];
+                if (wpIdx >= 0) { CanalWp& w = cn.wps[wpIdx]; if (k == "Offset") ParseVec3(v, w.off); else if (k == "Anchor") w.anchor = TomlStr(v); }
+                else if (inPos) { if (k == "Offset") ParseVec3(v, cn.off); else if (k == "Anchor") cn.anchor = TomlStr(v); }
+            }
+            for (auto& c : cfg.canals) if (c.anchor.empty()) c.anchor = c.name == "Mouth" ? "NPC Head [Head]" : "NPC Pelvis [Pelv]";
+            if (!cfg.key.empty() && !cfg.canals.empty()) g_cfgs.push_back(std::move(cfg));
+        }
+        std::string o; for (auto& c : g_cfgs) { o += c.key + "("; for (auto& cn : c.canals) o += cn.name + ":" + std::to_string(cn.wps.size()) + " "; o += ") "; }
+        Log(std::format("Canals: {} configs loaded: {}", g_cfgs.size(), o));
+    }
+    const CanalCfg* CfgFor(const std::string& bq) { const auto k = NormBq(bq); if (k.empty()) return nullptr; for (auto& c : g_cfgs) if (c.key == k) return &c; return nullptr; }
+    bool BuildPath(RE::NiAVObject* root, const Canal& c, std::vector<RE::NiPoint3>& pts) {
+        pts.clear();
+        auto* an = root->GetObjectByName(c.anchor.c_str()); if (!an) return false;
+        RE::NiPoint3 p = an->world * RE::NiPoint3{ c.off[0], c.off[1], c.off[2] };
+        pts.push_back(p);
+        RE::NiAVObject* frame = an;
+        for (auto& w : c.wps) {
+            const RE::NiPoint3 o{ w.off[0], w.off[1], w.off[2] };
+            if (!w.anchor.empty()) {
+                auto* nd = root->GetObjectByName(w.anchor.c_str()); if (!nd) continue;
+                frame = nd; p = nd->world * o;
+            } else {
+                const RE::NiPoint3 d = frame->world.rotate * o;
+                p = p + d * frame->world.scale;
+            }
+            pts.push_back(p);
+        }
+        return pts.size() >= 2;
+    }
+    RE::NiAVObject* TipNode(RE::NiAVObject* root) {
+        static const char* names[] = { "NPC Genitals06 [Gen06]", "NPC Genitals05 [Gen05]", "NPC Genitals04 [Gen04]", "NPC Genitals03 [Gen03]", "NPC Genitals02 [Gen02]", "NPC Genitals01 [Gen01]" };
+        for (auto* n : names) if (auto* o = root->GetObjectByName(n)) return o;
+        return nullptr;
+    }
+    bool ClosestOnPath(const std::vector<RE::NiPoint3>& pts, const RE::NiPoint3& t, RE::NiPoint3& out, float& dist) {
+        bool found = false; dist = 1e9f;
+        for (std::size_t i = 0; i + 1 < pts.size(); i++) {
+            const RE::NiPoint3 a = pts[i], b = pts[i + 1], ab = b - a;
+            const float len2 = ab.x * ab.x + ab.y * ab.y + ab.z * ab.z; if (len2 < 1e-6f) continue;
+            const RE::NiPoint3 at = t - a;
+            float u = (at.x * ab.x + at.y * ab.y + at.z * ab.z) / len2;
+            if (u < 0.f && i > 0) u = 0.f;
+            if (u > 1.f && i + 2 < pts.size()) u = 1.f;
+            if (u < 0.f || u > 1.f) continue;
+            const RE::NiPoint3 c = a + ab * u; const RE::NiPoint3 d = t - c;
+            const float dd = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+            if (dd < dist) { dist = dd; out = c; found = true; }
+        }
+        return found;
+    }
+    void SolveScene(double sec) {   // game thread, inside Tick, after the stand-ins were posed
+        (void)sec;
+        static long tick = 0; if (++tick % 3) return;
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
+        auto* cell = pc->GetParentCell(); if (!cell) return;
+        struct Ent { std::uint32_t id; RE::Actor* a; std::string bq; };
+        std::vector<Ent> ents;
+        if (auto r = g_standIn.get()) if (auto* a = r->As<RE::Actor>(); a && a->Is3DLoaded()) ents.push_back({ 0u, a, std::string("Skyrim.esm|7") });
+        for (auto& c : g_crowd) if (auto r = c.h.get()) if (auto* a = r->As<RE::Actor>(); a && a->Is3DLoaded()) {
+            std::string bq; { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); if (it != g_actors.end()) bq = it->second.bq; }
+            ents.push_back({ c.id, a, bq });
+        }
+        if (g_contactOn.load()) for (auto& e : ents) {
+            const float m = MeasureContact(e.a, cell);
+            if (m == 999.f) continue;
+            auto& ad = g_adj[e.id];
+            if (std::fabs(m) > 0.4f) ad[2] = std::clamp(ad[2] + m * 0.35f, -45.f, 45.f);
+            if (g_solveLog < 12 && std::fabs(m) > 0.4f) { g_solveLog++; Log(std::format("Contact: actor {:X} error {:.1f} -> correction {:.1f}", e.id, m, ad[2])); }
+        }
+        if (g_canalOn.load()) {
+            if (!g_cfgsLoaded) LoadCanalConfigs();
+            if (g_cfgs.empty()) return;
+            const float mx = g_canalMax.load();
+            for (auto& ins : ents) {
+                auto* iroot = ins.a->Get3D(); if (!iroot) continue;
+                auto* tipNode = TipNode(iroot); if (!tipNode) continue;
+                const RE::NiPoint3 tip = tipNode->world.translate;
+                RE::NiPoint3 best{}; float bestD = 1e9f; bool have = false;
+                for (auto& rcv : ents) {
+                    if (rcv.id == ins.id) continue;
+                    const CanalCfg* cfg = CfgFor(rcv.bq); if (!cfg) continue;
+                    auto* rroot = rcv.a->Get3D(); if (!rroot) continue;
+                    for (auto& cn : cfg->canals) {
+                        std::vector<RE::NiPoint3> pts; if (!BuildPath(rroot, cn, pts)) continue;
+                        RE::NiPoint3 cp; float d;
+                        if (ClosestOnPath(pts, tip, cp, d) && d < bestD) { bestD = d; best = cp; have = true; }
+                    }
+                }
+                auto& ad = g_adj[ins.id];
+                if (have && bestD < 30.f) {
+                    const RE::NiPoint3 r = best - tip;
+                    ad[0] = std::clamp(ad[0] + r.x * 0.25f, -mx, mx);
+                    ad[1] = std::clamp(ad[1] + r.y * 0.25f, -mx, mx);
+                    if (!g_contactOn.load()) ad[2] = std::clamp(ad[2] + r.z * 0.25f, -mx, mx);
+                    static int lg = 0; if (lg < 10 && bestD > 0.5f) { lg++; Log(std::format("Canal: inserter {:X} tip is {:.1f} from the path, correction now {:.1f},{:.1f},{:.1f}", ins.id, bestD, ad[0], ad[1], ad[2])); }
+                } else { ad[0] *= 0.92f; ad[1] *= 0.92f; }
+            }
         }
     }
 
@@ -1327,7 +1540,8 @@ namespace {
         ParkPlayer();
         EvSet("DirectorMode_PlaybackActive", true);
         Log("Camera takeover started");
-        if (g_tlWasOpen) { g_tlWasOpen = false; TimelineShow(true); }
+        g_adj.clear(); g_solveLog = 0; g_cfgsLoaded = false;
+        if (g_tlWasOpen) g_tlReopenAt = NowSec() + 6.0;   // the scene needs a few seconds without the window to initialise
     }
     void ReturnHome() {
         if (!g_traveled.load()) { if (g_saved.valid) ClearStart(); return; }
@@ -1612,7 +1826,8 @@ namespace {
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
             if (g_parked.on) HidePlayerModel(true);
-            if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); UpdateProps(g_pos.load()); }
+            if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); UpdateProps(g_pos.load()); SolveScene(g_pos.load()); }
+            if (g_tlReopenAt > 0 && NowSec() > g_tlReopenAt) { g_tlReopenAt = 0; g_tlWasOpen = false; TimelineShow(true); }
             ++g_ticks;
             if (now - g_lastDiag > 2.0) {
                 g_lastDiag = now;
@@ -1847,7 +2062,7 @@ namespace {
     // ---- menu
     void __stdcall RenderPanel() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.27.0 (separate from the Recorder)");
+        Text("Director Mode: Editor 0.28.0 (separate from the Recorder)");
         Text("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
@@ -1902,6 +2117,13 @@ namespace {
             { std::lock_guard<std::mutex> lk(g_mx); int na = 0; for (auto& kv : g_actors) if (!kv.second.pc) na++; Text("Other recorded actors with tracks: %d", na); }
             bool pb = g_poseBones.load(); if (Checkbox("Move the stand-in's bones from the recording (experimental)", &pb)) g_poseBones = pb;
             bool pf = g_playFace.load(); if (Checkbox("Play back faces and lips from the recording", &pf)) g_playFace = pf;
+            { bool fg0 = g_faceG[0].load(), fg1 = g_faceG[1].load(), fg2 = g_faceG[2].load(), fg3 = g_faceG[3].load();
+              if (Checkbox("Face: expressions", &fg0)) g_faceG[0] = fg0; if (Checkbox("Face: modifiers (eyes, brows)", &fg1)) g_faceG[1] = fg1;
+              if (Checkbox("Face: phonemes (lip shapes)", &fg2)) g_faceG[2] = fg2; if (Checkbox("Face: custom (other mods)", &fg3)) g_faceG[3] = fg3; }
+            { bool co = g_contactOn.load(); if (Checkbox("Keep every actor on the surface under them (floor, bed, ground): no poking through, no floating", &co)) g_contactOn = co;
+              bool cn = g_canalOn.load(); if (Checkbox("Line partners up with the mouth / vagina / anus paths from the PPA override configs", &cn)) g_canalOn = cn;
+              float cmx = g_canalMax.load(); if (SliderFloat("Most the canal alignment may move a partner (units)", &cmx, 0.f, 60.f, "%.0f")) g_canalMax = cmx;
+              float cmg = g_contactMargin.load(); if (SliderFloat("Surface margin (+ lifts everyone, units)", &cmg, -5.f, 5.f, "%.1f")) g_contactMargin = cmg; }
             bool ph = g_physBones.load(); if (Checkbox("Copy genital, mouth and soft-body bone positions and scale (penetration / BJ physics)", &ph)) g_physBones = ph;
             { float z1 = g_zOffPl.load(); if (SliderFloat("Height correction: your character (units, +up)", &z1, -30.f, 30.f)) g_zOffPl = z1;
               float z2 = g_zOffOth.load(); if (SliderFloat("Height correction: other actors (units, +up)", &z2, -30.f, 30.f)) g_zOffOth = z2; }
@@ -1936,7 +2158,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.27.0 loaded");
+    Log("Director Mode: Editor 0.28.0 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -1951,7 +2173,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
         }
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             EvSet("DirectorMode_PlaybackActive", false);
-            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.27.0\n"; }
+            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.28.0\n"; }
             Rescan();
             LoadStart();
             if (SKSEMenuFramework::IsInstalled()) {

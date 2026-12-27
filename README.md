@@ -2,7 +2,7 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.27.0)
+## Existing features (as of 0.28.0)
 - Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
 - Timeline window (0.24): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
 - Camera system, step 1 (0.24, fixed in 0.25): recorded camera, free fly, first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track. Camera axes are fixed (forward +Y, up +Z, checked against a real recording).
@@ -31,6 +31,13 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.28.0
+- Surface contact (new): every stand-in is checked against the surface under its body (floor, bed, ground, cliff) with a physics ray and nudged until its lowest body part rests on it. Nothing pokes through, nothing floats, whatever SexLab or the heel fix did to the height. Checkbox plus a "Surface margin" slider. The log shows the first "Contact:" corrections.
+- Canal alignment (new): reads the PPA override configs (Data\SKSE\Plugins\ppa-override-configs, mouth / vagina / anus paths per actor), rebuilds each path on the live skeleton and nudges the partner sideways so that the tip of his penis lies on the path. Limit slider (default 20 units). The log shows "Canals: N configs loaded" and the first "Canal:" corrections.
+- Footwear is now equipped last on stand-ins (the heel fix only works when shoes go on after everything else).
+- Timeline window: closed for the start of playback and reopened 6 seconds after the camera takes over.
+- Face: four checkboxes (expressions, modifiers, phonemes, custom) to test which face data plays; the log notes when the game overwrites what we wrote ("Face: the game changed group...").
 
 ### 0.27.0
 - Faces and lips (new): the recorded expression, modifier, phoneme and custom face values are written onto the stand-ins every frame (your character and the nearby actors). Checkbox "Play back faces and lips". The log shows "Face: wrote N values" for the first few frames.

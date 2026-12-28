@@ -488,6 +488,8 @@ namespace {
     // While playback is on we replace that state's Update so ours is the only thing moving the camera.
     void Tick();
     void TimelineShow(bool on);
+    MENU_WINDOW g_newTimeWin = nullptr;
+    void NewTimelineShow(bool on);
     bool g_tlWasOpen = false; double g_tlReopenAt = 0;
     using UpdateFn = void (*)(RE::TESCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
     UpdateFn g_origUpdate = nullptr;
@@ -813,8 +815,23 @@ namespace {
     // Automatic corrections per stand-in (key 0 = your character): x, y, z in game units, added to the recorded position.
     std::map<std::uint32_t, std::array<float, 3>> g_adj;   // game thread only
     std::atomic<bool> g_contactOn{ true }, g_canalOn{ true };
-    std::atomic<float> g_canalMax{ 20.f };
+    std::atomic<float> g_canalMax{ 12.f };
     inline std::array<float, 3> AdjOf(std::uint32_t id) { auto it = g_adj.find(id); return it == g_adj.end() ? std::array<float, 3>{ 0, 0, 0 } : it->second; }
+    // Size: SexLab resizes actors so the animation fits; the recording has each actor's scale per sample. The copy's 3D root is scaled to match.
+    std::map<std::uint32_t, float> g_scale0;   // the root scale each copy had before we touched it (game thread only)
+    int g_scaleLog = 0;
+    void ApplyScale(RE::Actor* a, std::uint32_t id, float recorded) {
+        if (recorded < 0.2f || recorded > 5.f) return;
+        auto* root = a->Get3D(); if (!root) return;
+        const float own = a->GetScale(); if (own < 0.05f) return;
+        auto it = g_scale0.find(id);
+        if (it == g_scale0.end()) it = g_scale0.emplace(id, root->local.scale).first;
+        const float target = std::clamp(it->second * (recorded / own), 0.3f, 3.f);
+        if (std::fabs(root->local.scale - target) > 0.0005f) {
+            root->local.scale = target;
+            if (g_scaleLog < 8) { g_scaleLog++; Log(std::format("Scale: actor {:X} recorded {:.3f}, own {:.3f}, root scale {:.3f} -> {:.3f}", id, recorded, own, it->second, target)); }
+        }
+    }
     void ApplyOutfit(RE::Actor* a, double sec, std::uint32_t id, OutfitState& st);
     void UpdateStandIn(double sec) {   // game thread, inside Tick
         auto ref = g_standIn.get(); if (!ref) return;
@@ -823,6 +840,7 @@ namespace {
         if (!SampleTrack(sec, v, bones)) return;
         { const auto ad = AdjOf(0); a->SetPosition(RE::NiPoint3{ v[0] + ad[0], v[1] + ad[1], v[2] + g_zOffPl.load() + ad[2] }, true); }
         a->SetRotationZ(v[5]);
+        ApplyScale(a, 0, v[6]);
         { std::vector<float> fc[4]; bool okf; { std::lock_guard<std::mutex> lk(g_mx); okf = SampleFace(g_track, sec, fc); } if (okf) ApplyFace(a, fc); }
         if (g_dress.load() && NowSec() - g_spawnAt.load() > 1.5) ApplyOutfit(a, sec, 0, g_plOut);
         if (g_poseBones.load() && !bones.empty()) {
@@ -1113,6 +1131,7 @@ namespace {
             if (!ok) continue;
             { const auto ad = AdjOf(c.id); a->SetPosition(RE::NiPoint3{ v[0] + ad[0], v[1] + ad[1], v[2] + g_zOffOth.load() + ad[2] }, true); }
             a->SetRotationZ(v[5]);
+            ApplyScale(a, c.id, v[6]);
             { std::vector<float> fc[4]; bool okf; { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); okf = it != g_actors.end() && SampleFace(it->second.keys, sec, fc); } if (okf) ApplyFace(a, fc); }
             if (g_poseBones.load()) PoseBones(a, c.keys, bones);
         }
@@ -1123,17 +1142,26 @@ namespace {
     //    Nothing pokes through, nothing floats, whatever SexLab or the heel fix did to the height.
     // 2) Canals: the orifice paths from the PPA override configs (mouth, vagina, anus) are rebuilt on the live skeleton; the partner is nudged so that
     //    the tip of his penis lies on the path (sideways; height comes from the contact step; depth along the path is left to the recorded thrusting).
+    // The first surface below `from` that is not an actor (character capsules would count as floor otherwise). A ray that starts inside something is ignored.
     bool DownRay(RE::TESObjectCELL* cell, const RE::NiPoint3& from, float down, float& hitZ) {
         auto* w = cell ? cell->GetbhkWorld() : nullptr; if (!w) return false;
         auto* flt = RE::bhkCollisionFilter::GetSingleton(); if (!flt) return false;
         const float sc = RE::bhkWorld::GetWorldScale();
-        RE::bhkPickData pd;
-        pd.rayInput.from = RE::hkVector4(from * sc);
-        pd.rayInput.to = RE::hkVector4((from + RE::NiPoint3{ 0.f, 0.f, -down }) * sc);
-        pd.rayInput.filterInfo = (flt->GetNewSystemGroup() << 16) | static_cast<std::uint32_t>(RE::COL_LAYER::kLOS);
-        if (!w->PickObject(pd) || !pd.rayOutput.HasHit()) return false;
-        hitZ = from.z - down * pd.rayOutput.hitFraction;
-        return true;
+        RE::NiPoint3 start = from; float left = down;
+        for (int it = 0; it < 5 && left > 1.f; it++) {
+            RE::bhkPickData pd;
+            pd.rayInput.from = RE::hkVector4(start * sc);
+            pd.rayInput.to = RE::hkVector4((start + RE::NiPoint3{ 0.f, 0.f, -left }) * sc);
+            pd.rayInput.filterInfo = (flt->GetNewSystemGroup() << 16) | static_cast<std::uint32_t>(RE::COL_LAYER::kLOS);
+            if (!w->PickObject(pd) || !pd.rayOutput.HasHit()) return false;
+            const float frac = pd.rayOutput.hitFraction;
+            const float z = start.z - left * frac;
+            RE::TESObjectREFR* ref = pd.rayOutput.rootCollidable ? RE::TESHavokUtilities::FindCollidableRef(*pd.rayOutput.rootCollidable) : nullptr;
+            if (ref && ref->As<RE::Actor>()) { const float step = left * frac + 1.f; start.z -= step; left -= step; continue; }   // an actor: look below it
+            if (frac < 0.02f && it == 0) return false;   // started inside geometry: not a surface we can trust
+            hitZ = z; return true;
+        }
+        return false;
     }
     struct ContactNode { const char* name; float r; };
     const ContactNode kContact[] = {
@@ -1144,7 +1172,7 @@ namespace {
         { "NPC L Forearm [LLar]", 4.f }, { "NPC R Forearm [RLar]", 4.f } };
     std::atomic<float> g_contactMargin{ 0.f };
     int g_solveLog = 0;
-    // Remaining height error of the actor (+ = sunk into the surface, - = floating). 999 = unknown.
+    // How far the actor is below (+) or above (-) the surface under its lowest body part. 999 = unknown.
     float MeasureContact(RE::Actor* a, RE::TESObjectCELL* cell) {
         auto* root = a->Get3D(); if (!root) return 999.f;
         float maxDepth = -999.f, minGap = 999.f; int used = 0;
@@ -1152,16 +1180,15 @@ namespace {
             auto* nd = root->GetObjectByName(cn.name); if (!nd) continue;
             const RE::NiPoint3 p = nd->world.translate;
             float hz;
-            if (!DownRay(cell, RE::NiPoint3{ p.x, p.y, p.z + 50.f }, 50.f + 140.f, hz)) continue;
+            if (!DownRay(cell, RE::NiPoint3{ p.x, p.y, p.z + 30.f }, 30.f + 120.f, hz)) continue;
             const float bottom = p.z - cn.r - g_contactMargin.load();
             maxDepth = std::max(maxDepth, hz - bottom);
             minGap = std::min(minGap, bottom - hz);
             used++;
         }
         if (!used) return 999.f;
-        if (maxDepth > 0.4f) return maxDepth;
-        if (minGap < 25.f && minGap > 0.4f) return -minGap;
-        return 0.f;
+        if (maxDepth > 0.f) return maxDepth;   // poking through
+        return -minGap;                        // floating by this much (negative)
     }
     struct CanalWp { float off[3] = {}; std::string anchor; };
     struct Canal { std::string name, anchor; float off[3] = {}; std::vector<CanalWp> wps; };
@@ -1242,10 +1269,22 @@ namespace {
         }
         return pts.size() >= 2;
     }
-    RE::NiAVObject* TipNode(RE::NiAVObject* root) {
-        static const char* names[] = { "NPC Genitals06 [Gen06]", "NPC Genitals05 [Gen05]", "NPC Genitals04 [Gen04]", "NPC Genitals03 [Gen03]", "NPC Genitals02 [Gen02]", "NPC Genitals01 [Gen01]" };
-        for (auto* n : names) if (auto* o = root->GetObjectByName(n)) return o;
-        return nullptr;
+    void CollectGenital(RE::NiAVObject* n, std::vector<RE::NiAVObject*>& out, int depth = 0) {
+        if (!n || depth > 40) return;
+        const char* nm = n->name.c_str();
+        if (nm && (std::strstr(nm, "Genital") || std::strstr(nm, "Penis") || std::strstr(nm, "Schlong") || std::strstr(nm, "SOS"))) out.push_back(n);
+        if (auto* nn = n->AsNode()) for (auto& ch : nn->GetChildren()) if (ch) CollectGenital(ch.get(), out, depth + 1);
+    }
+    std::set<std::uint32_t> g_tipLogged;
+    // The tip of the penis: of all genital-named nodes, the one farthest from the pelvis.
+    RE::NiAVObject* TipNode(RE::NiAVObject* root, std::uint32_t id) {
+        std::vector<RE::NiAVObject*> g; CollectGenital(root, g);
+        if (g.empty()) { if (g_tipLogged.insert(id).second) Log(std::format("Canal: actor {:X} has no genital-named nodes", id)); return nullptr; }
+        auto* pel = root->GetObjectByName("NPC Pelvis [Pelv]");
+        RE::NiAVObject* best = g[0]; float bd = -1.f;
+        for (auto* n : g) { const RE::NiPoint3 d = n->world.translate - (pel ? pel->world.translate : RE::NiPoint3{}); const float dd = d.x * d.x + d.y * d.y + d.z * d.z; if (dd > bd) { bd = dd; best = n; } }
+        if (g_tipLogged.insert(id).second) { std::string o; for (auto* n : g) { o += n->name.c_str(); o += "; "; if (o.size() > 400) break; } Log(std::format("Canal: actor {:X} genital nodes ({}): {} -> tip {}", id, g.size(), o, best->name.c_str())); }
+        return best;
     }
     bool ClosestOnPath(const std::vector<RE::NiPoint3>& pts, const RE::NiPoint3& t, RE::NiPoint3& out, float& dist) {
         bool found = false; dist = 1e9f;
@@ -1275,12 +1314,32 @@ namespace {
             std::string bq; { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); if (it != g_actors.end()) bq = it->second.bq; }
             ents.push_back({ c.id, a, bq });
         }
-        if (g_contactOn.load()) for (auto& e : ents) {
-            const float m = MeasureContact(e.a, cell);
-            if (m == 999.f) continue;
-            auto& ad = g_adj[e.id];
-            if (std::fabs(m) > 0.4f) ad[2] = std::clamp(ad[2] + m * 0.35f, -45.f, 45.f);
-            if (g_solveLog < 12 && std::fabs(m) > 0.4f) { g_solveLog++; Log(std::format("Contact: actor {:X} error {:.1f} -> correction {:.1f}", e.id, m, ad[2])); }
+        if (g_contactOn.load()) {
+            // Everyone's height is compared with everyone else's. If all of them are off by about the same amount the measurement (not the actors) is wrong,
+            // so that common amount is removed. Actors standing in a scene (another copy within 130 units) may be corrected a little, the others hardly at all.
+            struct M { Ent* e; float m; bool scene; };
+            std::vector<M> ms;
+            for (auto& e : ents) {
+                const float m = MeasureContact(e.a, cell); if (m == 999.f) continue;
+                bool scene = false;
+                for (auto& o : ents) if (o.id != e.id) { const auto d = o.a->GetPosition() - e.a->GetPosition(); if (d.x * d.x + d.y * d.y < 130.f * 130.f) { scene = true; break; } }
+                ms.push_back({ &e, m, scene });
+            }
+            if (!ms.empty()) {
+                std::vector<float> v; for (auto& x : ms) v.push_back(x.m);
+                std::sort(v.begin(), v.end());
+                const float S = v[v.size() / 2];
+                const bool systematic = std::fabs(S) > 3.f;
+                for (auto& x : ms) {
+                    auto& ad = g_adj[x.e->id];
+                    const float err = systematic ? x.m - S : x.m;
+                    if (std::fabs(err) > 40.f) continue;
+                    if (x.scene) { if (std::fabs(err) > 0.5f) ad[2] = std::clamp(ad[2] + err * 0.25f, -12.f, 12.f); }
+                    else if (std::fabs(x.m) < 6.f) { if (std::fabs(err) > 0.5f) ad[2] = std::clamp(ad[2] + err * 0.25f, -6.f, 6.f); }
+                    else ad[2] *= 0.9f;
+                    if (g_solveLog < 14 && std::fabs(err) > 0.5f) { g_solveLog++; Log(std::format("Contact: actor {:X} {} off by {:.1f} (common {:.1f}{}) -> correction {:.1f}", x.e->id, x.scene ? "scene" : "other", x.m, S, systematic ? ", removed" : "", ad[2])); }
+                }
+            }
         }
         if (g_canalOn.load()) {
             if (!g_cfgsLoaded) LoadCanalConfigs();
@@ -1288,7 +1347,7 @@ namespace {
             const float mx = g_canalMax.load();
             for (auto& ins : ents) {
                 auto* iroot = ins.a->Get3D(); if (!iroot) continue;
-                auto* tipNode = TipNode(iroot); if (!tipNode) continue;
+                auto* tipNode = TipNode(iroot, ins.id); if (!tipNode) continue;
                 const RE::NiPoint3 tip = tipNode->world.translate;
                 RE::NiPoint3 best{}; float bestD = 1e9f; bool have = false;
                 for (auto& rcv : ents) {
@@ -1301,6 +1360,7 @@ namespace {
                         if (ClosestOnPath(pts, tip, cp, d) && d < bestD) { bestD = d; best = cp; have = true; }
                     }
                 }
+                { static double lastD = 0; static int nD = 0; if (NowSec() - lastD > 3.0 && nD < 14 && have) { lastD = NowSec(); nD++; Log(std::format("Canal: inserter {:X} tip is {:.1f} units from the nearest canal path", ins.id, bestD)); } }
                 auto& ad = g_adj[ins.id];
                 if (have && bestD < 30.f) {
                     const RE::NiPoint3 r = best - tip;
@@ -1540,7 +1600,8 @@ namespace {
         ParkPlayer();
         EvSet("DirectorMode_PlaybackActive", true);
         Log("Camera takeover started");
-        g_adj.clear(); g_solveLog = 0; g_cfgsLoaded = false;
+        g_adj.clear(); g_solveLog = 0; g_cfgsLoaded = false; g_scale0.clear(); g_scaleLog = 0; g_tipLogged.clear();
+        NewTimelineShow(true);
         if (g_tlWasOpen) g_tlReopenAt = NowSec() + 6.0;   // the scene needs a few seconds without the window to initialise
     }
     void ReturnHome() {
@@ -1565,6 +1626,7 @@ namespace {
         if (g_travelBusy.load()) g_cancel = true;
         if (auto pc = RE::PlayerCamera::GetSingleton()) pc->ForceThirdPerson();
         Log("Camera released");
+        NewTimelineShow(false);
         EvSet("DirectorMode_PlaybackActive", false);
         SKSE::GetTaskInterface()->AddTask([] { UnparkPlayer(); RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); });
         if (g_auto.load()) ReturnHome();
@@ -2036,14 +2098,77 @@ namespace {
         End();
         if (!open) g_timeWin->IsOpen = false;
     }
+
+    // ---- New timeline: a bar drawn over the game that never pauses anything. It has its own mouse pointer, driven by the
+    // mouse movement events, so it needs no keys and no cursor from the menu system.
+    void NewTimelineShow(bool on) { if (g_newTimeWin) g_newTimeWin->IsOpen = on; }
+    std::atomic<float> g_nlX{ 960.f }, g_nlY{ 1000.f }, g_nlW{ 1920.f }, g_nlH{ 1080.f };
+    std::atomic<bool> g_nlPress{ false }, g_nlHeld{ false };
+    bool g_nlDrag = false;
+    bool NlInBand(float y) { return y >= g_nlH.load() - 100.f; }
+    void __stdcall RenderNewTimeline() {
+        using namespace ImGuiMCP;
+        if (!g_newTimeWin) return;
+        g_newTimeWin->BlockUserInput = false;
+        auto io = GetIO(); if (!io || !g_play.load()) return;
+        auto dl = GetForegroundDrawList(); if (!dl) return;
+        const float W = io->DisplaySize.x, H = io->DisplaySize.y; g_nlW = W; g_nlH = H;
+        float cx = std::clamp(g_nlX.load(), 0.f, W), cy = std::clamp(g_nlY.load(), 0.f, H);
+        const double len = Duration(); const double pos = g_pos.load();
+        const float bx0 = W * 0.06f, bx1 = W * 0.94f, ty = H - 82.f, th = 12.f;
+        const float frac = len > 0 ? (float)std::clamp(pos / len, 0.0, 1.0) : 0.f;
+        ImDrawListManager::AddRectFilled(dl, ImVec2(0.f, H - 100.f), ImVec2(W, H), IM_COL32(8, 8, 12, 175), 0.f, 0);
+        ImDrawListManager::AddRectFilled(dl, ImVec2(bx0, ty), ImVec2(bx1, ty + th), IM_COL32(70, 72, 84, 255), 5.f, 0);
+        ImDrawListManager::AddRectFilled(dl, ImVec2(bx0, ty), ImVec2(bx0 + (bx1 - bx0) * frac, ty + th), IM_COL32(90, 170, 235, 255), 5.f, 0);
+        ImDrawListManager::AddCircleFilled(dl, ImVec2(bx0 + (bx1 - bx0) * frac, ty + th * 0.5f), 9.f, IM_COL32(240, 240, 245, 255), 16);
+        for (float m : g_marks) if (len > 0) { const float mx = bx0 + (bx1 - bx0) * (float)std::clamp(m / len, 0.0, 1.0); ImDrawListManager::AddRectFilled(dl, ImVec2(mx - 1.f, ty - 5.f), ImVec2(mx + 1.f, ty + th + 5.f), IM_COL32(240, 190, 60, 255), 0.f, 0); }
+        char tb[96]; std::snprintf(tb, sizeof tb, "%s   %.1f / %.1f s   %.2fx", g_paused.load() ? "PAUSED" : "PLAYING", pos, len, g_speed);
+        ImDrawListManager::AddText(dl, ImVec2(bx0, ty - 24.f), IM_COL32(235, 235, 240, 255), tb);
+        struct Btn { const char* t; int act; };
+        const Btn btns[] = { { g_paused.load() ? "Resume" : "Pause", 0 }, { "-5 s", 1 }, { "+5 s", 2 }, { "0.5x", 3 }, { "1x", 4 }, { "2x", 5 }, { "Stop", 6 } };
+        const float bw = 70.f, bh = 28.f, by = H - 50.f; float bx = bx0;
+        const bool press = g_nlPress.exchange(false);
+        const bool held = g_nlHeld.load();
+        if (press && cy >= ty - 10.f && cy <= ty + th + 10.f && cx >= bx0 - 10.f && cx <= bx1 + 10.f) g_nlDrag = true;
+        if (!held) g_nlDrag = false;
+        if (g_nlDrag && len > 0) g_pos = (double)std::clamp((cx - bx0) / (bx1 - bx0), 0.f, 1.f) * len;
+        for (const auto& b : btns) {
+            const bool over = cx >= bx && cx <= bx + bw && cy >= by && cy <= by + bh;
+            ImDrawListManager::AddRectFilled(dl, ImVec2(bx, by), ImVec2(bx + bw, by + bh), over ? IM_COL32(95, 120, 160, 255) : IM_COL32(52, 56, 70, 255), 5.f, 0);
+            const ImVec2 ts = CalcTextSize(b.t);
+            ImDrawListManager::AddText(dl, ImVec2(bx + (bw - ts.x) * 0.5f, by + (bh - ts.y) * 0.5f), IM_COL32(240, 240, 245, 255), b.t);
+            if (press && over) {
+                switch (b.act) {
+                case 0: g_paused = !g_paused.load(); break;
+                case 1: g_pos = std::max(0.0, g_pos.load() - 5.0); break;
+                case 2: g_pos = std::min(len, g_pos.load() + 5.0); break;
+                case 3: g_speed = 0.5f; break;
+                case 4: g_speed = 1.f; break;
+                case 5: g_speed = 2.f; break;
+                case 6: SKSE::GetTaskInterface()->AddTask([] { Stop(); }); break;
+                }
+            }
+            bx += bw + 8.f;
+        }
+        ImDrawListManager::AddText(dl, ImVec2(bx + 12.f, by + 6.f), IM_COL32(170, 175, 190, 255), "Move the mouse onto this bar to use it. Hold Shift to steer the free camera.");
+        ImDrawListManager::AddTriangleFilled(dl, ImVec2(cx, cy), ImVec2(cx + 13.f, cy + 9.f), ImVec2(cx + 4.f, cy + 14.f), IM_COL32(255, 255, 255, 255));
+    }
     bool __stdcall OnRadialKey(RE::InputEvent* ev) {
         for (auto e = ev; e; e = e->next) {
             if (e->eventType == RE::INPUT_EVENT_TYPE::kMouseMove) {
-                if (g_play.load() && g_camMode == CM_FREE) { auto m = static_cast<RE::MouseMoveEvent*>(e); g_mdx += m->mouseInputX; g_mdy += m->mouseInputY; g_mouseSeen++; }
+                auto m = static_cast<RE::MouseMoveEvent*>(e);
+                if (g_play.load() && g_camMode == CM_FREE) { g_mdx += m->mouseInputX; g_mdy += m->mouseInputY; g_mouseSeen++; }
+                if (g_newTimeWin && g_newTimeWin->IsOpen.load() && g_play.load() && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+                    g_nlX = std::clamp(g_nlX.load() + (float)m->mouseInputX, 0.f, g_nlW.load()); g_nlY = std::clamp(g_nlY.load() + (float)m->mouseInputY, 0.f, g_nlH.load());
+                }
                 continue;
             }
             if (e->eventType != RE::INPUT_EVENT_TYPE::kButton) continue;
             auto b = e->AsButtonEvent();
+            if (b && b->GetDevice() == RE::INPUT_DEVICE::kMouse && b->GetIDCode() == 0 && g_newTimeWin && g_newTimeWin->IsOpen.load() && g_play.load() && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+                if (b->IsDown() && NlInBand(g_nlY.load())) { g_nlPress = true; g_nlHeld = true; return true; }
+                if (b->IsUp() && g_nlHeld.exchange(false)) return true;
+            }
             if (b && b->GetDevice() == RE::INPUT_DEVICE::kMouse && b->IsDown() && g_play.load() && g_camMode == CM_FREE && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {   // Shift + wheel = fly speed
                 const auto id = b->GetIDCode();
                 if (id == 8) g_flySpeed = std::min(8000.f, g_flySpeed * 1.25f);
@@ -2059,17 +2184,17 @@ namespace {
         return false;
     }
 
-    // ---- menu
-    void __stdcall RenderPanel() {
+    // ---- menu (split into pages so nothing is cut off)
+    void Tip(const char* t) { using namespace ImGuiMCP; if (IsItemHovered()) SetTooltip("%s", t); }
+    void __stdcall RenderPagePlayback() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.28.0 (separate from the Recorder)");
-        Text("Recordings folder: %s", RecDir().string().c_str());
+        Text("Director Mode: Editor 0.29.0");
+        TextWrapped("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
-        if (g_recs.empty()) Text("No .dmz or .jsonl recordings found yet.");
+        if (g_recs.empty()) TextWrapped("No .dmz or .jsonl recordings found yet.");
         else {
             auto label = [](const std::string& f) { return f.empty() ? std::string("(top level)") : f; };
-            Text("Folder:");
-            SameLine();
+            Text("Folder:"); SameLine();
             if (BeginCombo("##folder", label(g_folders[g_folderSel]).c_str())) {
                 for (int i = 0; i < (int)g_folders.size(); i++)
                     if (Selectable(label(g_folders[i]).c_str(), g_folderSel == i)) { g_folderSel = i; ShowFolder(); }
@@ -2079,68 +2204,19 @@ namespace {
             for (int k = 0; k < (int)g_shown.size(); k++)
                 if (RadioButton(g_recs[g_shown[k]].name.c_str(), g_sel == k)) g_sel = k;
             if (!g_shown.empty() && !g_loading && Button("Load selected")) {
-                auto& r = g_recs[g_shown[g_sel]];
-                auto p = RecDir() / r.folder / r.name;
+                auto& r = g_recs[g_shown[g_sel]]; auto p = RecDir() / r.folder / r.name;
                 std::thread([p] { LoadFile(p); }).detach();
             }
         }
         if (g_loading) Text("Loading...");
-        { std::lock_guard<std::mutex> lk(g_mx); Text("%s", g_status.c_str()); }
+        { std::lock_guard<std::mutex> lk(g_mx); TextWrapped("%s", g_status.c_str()); }
         Separator();
         double len = 0; { std::lock_guard<std::mutex> lk(g_mx); if (g_cam.size() > 1) len = (g_cam.back().t - g_cam.front().t) / 1000.0; }
-        {
-            Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place; }
-            if (p.valid) Text("Recorded in: %s%s%s", p.interior ? p.cellName.c_str() : p.wsName.c_str(), p.interior ? "" : " / ", p.interior ? "" : p.cellName.c_str());
-            else if (len > 0) {
-                Text("WARNING: this recording has no place information, so Play cannot travel anywhere.");
-                Text("The camera will fly to the recorded world position wherever you are (nothing may be loaded there).");
-                Text("Record again with Director Mode: Recorder build 20 or newer.");
-            }
-            { std::lock_guard<std::mutex> lk(g_mx); if (g_places.size() > 1) Text("Zone changes in this recording: %d (the Editor takes you through them during playback)", (int)g_places.size() - 1); }
-            bool a = g_auto.load();
-            if (Checkbox("Auto-travel: go to the recorded place on Play, return when done", &a)) g_auto = a;
-            bool su = g_useStandIn.load(); if (Checkbox("Stand-in: show a copy of your character that follows the recorded path", &su)) g_useStandIn = su;
-            bool pk = g_parkPlayer.load(); if (Checkbox("Park your real character out of sight during playback, and put her back afterwards", &pk)) g_parkPlayer = pk;
-            bool fz = g_freezeNpcs.load(); if (Checkbox("Freeze NPCs around you during playback (AI off, back on afterwards)", &fz)) g_freezeNpcs = fz;
-            if (fs::exists(FrozenFile()) && !g_play.load() && !g_busy.load()) {
-                Text("Some NPCs may still be frozen from an earlier run (frozen.txt exists).");
-                if (Button("Restore NPCs")) { SKSE::GetTaskInterface()->AddTask([] { RestoreNpcs(); RestoreNpcsFromFile(); }); }
-            }
-            if (!g_play.load() && !g_busy.load()) {
-                if (Button("Clean up NPC copies (leftover duplicates of NPCs, AI off)")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupNpcCopies("button", false); RE::DebugNotification(std::format("Director Editor: removed {} NPC copies", n).c_str()); });
-                if (Button("Clean up NPC copies (wide: any runtime copy of a loaded NPC)")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupNpcCopies("button, wide", true); RE::DebugNotification(std::format("Director Editor: removed {} NPC copies (wide)", n).c_str()); });
-                if (Button("Debug: clean up duplicate copies of your character around here")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupLeftovers("button"); RE::DebugNotification(std::format("Director Editor: removed {} copies", n).c_str()); });
-            }
-            bool uc = g_useCrowd.load(); if (Checkbox("Other actors: bring back stand-ins for the recorded NPCs near the action (real ones are hidden meanwhile)", &uc)) g_useCrowd = uc;
-            bool dr = g_dress.load(); if (Checkbox("Dress the stand-ins from the recorded gear", &dr)) g_dress = dr;
-            int cm = g_crowdMax.load(); if (SliderInt("Most other stand-ins at once (0 = all)", &cm, 0, 200)) g_crowdMax = cm;
-            { std::lock_guard<std::mutex> lk(g_mx); int na = 0; for (auto& kv : g_actors) if (!kv.second.pc) na++; Text("Other recorded actors with tracks: %d", na); }
-            bool pb = g_poseBones.load(); if (Checkbox("Move the stand-in's bones from the recording (experimental)", &pb)) g_poseBones = pb;
-            bool pf = g_playFace.load(); if (Checkbox("Play back faces and lips from the recording", &pf)) g_playFace = pf;
-            { bool fg0 = g_faceG[0].load(), fg1 = g_faceG[1].load(), fg2 = g_faceG[2].load(), fg3 = g_faceG[3].load();
-              if (Checkbox("Face: expressions", &fg0)) g_faceG[0] = fg0; if (Checkbox("Face: modifiers (eyes, brows)", &fg1)) g_faceG[1] = fg1;
-              if (Checkbox("Face: phonemes (lip shapes)", &fg2)) g_faceG[2] = fg2; if (Checkbox("Face: custom (other mods)", &fg3)) g_faceG[3] = fg3; }
-            { bool co = g_contactOn.load(); if (Checkbox("Keep every actor on the surface under them (floor, bed, ground): no poking through, no floating", &co)) g_contactOn = co;
-              bool cn = g_canalOn.load(); if (Checkbox("Line partners up with the mouth / vagina / anus paths from the PPA override configs", &cn)) g_canalOn = cn;
-              float cmx = g_canalMax.load(); if (SliderFloat("Most the canal alignment may move a partner (units)", &cmx, 0.f, 60.f, "%.0f")) g_canalMax = cmx;
-              float cmg = g_contactMargin.load(); if (SliderFloat("Surface margin (+ lifts everyone, units)", &cmg, -5.f, 5.f, "%.1f")) g_contactMargin = cmg; }
-            bool ph = g_physBones.load(); if (Checkbox("Copy genital, mouth and soft-body bone positions and scale (penetration / BJ physics)", &ph)) g_physBones = ph;
-            { float z1 = g_zOffPl.load(); if (SliderFloat("Height correction: your character (units, +up)", &z1, -30.f, 30.f)) g_zOffPl = z1;
-              float z2 = g_zOffOth.load(); if (SliderFloat("Height correction: other actors (units, +up)", &z2, -30.f, 30.f)) g_zOffOth = z2; }
-            bool fb = g_fullBones.load(); if (Checkbox("Also copy bone positions and scale (can stretch bodies; off = rotations only)", &fb)) g_fullBones = fb;
-            { std::lock_guard<std::mutex> lk(g_mx); Text("Player track in this recording: %d samples, %d bones", (int)g_track.size(), (int)g_trackBones.size()); }
-            if (g_saved.valid) {
-                Text("Saved starting place: %s (%.0f, %.0f, %.0f)", (g_saved.interior ? g_saved.cellEd : g_saved.wsEd).c_str(), g_saved.x, g_saved.y, g_saved.z);
-                if (!g_play.load() && !g_busy.load()) {
-                    if (Button("Return to saved start")) { g_origin = g_saved; g_traveled = true; ReturnHome(); }
-                    SameLine();
-                    if (Button("Forget saved start")) ClearStart();
-                }
-            }
-            std::string n; { std::lock_guard<std::mutex> lk(g_mx); n = g_note; }
-            if (!n.empty()) Text("%s", n.c_str());
-            if (g_busy.load() && Button("Cancel travel")) g_cancel = true;
-        }
+        Place p; { std::lock_guard<std::mutex> lk(g_mx); p = g_place; }
+        if (p.valid) TextWrapped("Recorded in: %s%s%s", p.interior ? p.cellName.c_str() : p.wsName.c_str(), p.interior ? "" : " / ", p.interior ? "" : p.cellName.c_str());
+        else if (len > 0) TextWrapped("WARNING: this recording has no place information, so Play cannot travel anywhere. Record again with Recorder build 20 or newer.");
+        { std::lock_guard<std::mutex> lk(g_mx); if (g_places.size() > 1) TextWrapped("Zone changes in this recording: %d (the Editor takes you through them during playback)", (int)g_places.size() - 1); }
+        bool a = g_auto.load(); if (Checkbox("Auto-travel", &a)) g_auto = a; Tip("Go to the recorded place on Play and return to where you started when done.");
         if (len > 0) {
             if (g_busy.load()) Text("Working...");
             else if (!g_play) { if (Button("Play from camera")) Start(); }
@@ -2148,17 +2224,80 @@ namespace {
                 if (Button(g_paused ? "Resume" : "Pause")) g_paused = !g_paused.load();
                 SameLine(); if (Button("Stop / release camera")) Stop();
             }
-            float p = (float)g_pos.load();
-            if (SliderFloat("Time (s)", &p, 0.f, (float)len)) g_pos = p;
+            float t = (float)g_pos.load(); if (SliderFloat("Time (s)", &t, 0.f, (float)len)) g_pos = t;
             SliderFloat("Speed", &g_speed, 0.1f, 4.0f);
+            if (Button("New timeline on / off")) NewTimelineShow(!(g_newTimeWin && g_newTimeWin->IsOpen.load()));
+            Tip("The new timeline is a bar at the bottom of the screen. It opens by itself when playback starts and never pauses the game.");
+            SameLine(); if (Button("Old timeline window")) { if (g_timeWin) g_timeWin->IsOpen = true; }
+            Tip("The earlier timeline window. It pauses the world while open, so it is kept only for comparison.");
         }
-        Text("Camera playback is the first test: it shows whether the game accepts the recorded camera path.");
+        std::string n; { std::lock_guard<std::mutex> lk(g_mx); n = g_note; }
+        if (!n.empty()) TextWrapped("%s", n.c_str());
+        if (g_busy.load() && Button("Cancel travel")) g_cancel = true;
+    }
+    void __stdcall RenderPageActors() {
+        using namespace ImGuiMCP;
+        bool su = g_useStandIn.load(); if (Checkbox("Stand-in for your character", &su)) g_useStandIn = su; Tip("Show a copy of your character that follows the recorded path.");
+        bool pk = g_parkPlayer.load(); if (Checkbox("Park real character", &pk)) g_parkPlayer = pk; Tip("Move your real character out of sight during playback and put her back afterwards.");
+        bool fz = g_freezeNpcs.load(); if (Checkbox("Freeze NPCs nearby", &fz)) g_freezeNpcs = fz; Tip("Switch the AI of NPCs around you off during playback and back on afterwards.");
+        bool uc = g_useCrowd.load(); if (Checkbox("Other actors as stand-ins", &uc)) g_useCrowd = uc; Tip("Bring back stand-ins for the recorded NPCs near the action. The real ones are hidden meanwhile.");
+        bool dr = g_dress.load(); if (Checkbox("Dress stand-ins from recording", &dr)) g_dress = dr; Tip("Equip the gear that was recorded. Footwear is equipped last so heel fixes work.");
+        int cm = g_crowdMax.load(); if (SliderInt("Most stand-ins (0 = all)", &cm, 0, 200)) g_crowdMax = cm;
+        { std::lock_guard<std::mutex> lk(g_mx); int na = 0; for (auto& kv : g_actors) if (!kv.second.pc) na++; Text("Other recorded actors: %d", na); }
+        Separator();
+        if (fs::exists(FrozenFile()) && !g_play.load() && !g_busy.load()) {
+            TextWrapped("Some NPCs may still be frozen from an earlier run.");
+            if (Button("Restore NPCs")) { SKSE::GetTaskInterface()->AddTask([] { RestoreNpcs(); RestoreNpcsFromFile(); }); }
+        }
+        if (!g_play.load() && !g_busy.load()) {
+            if (Button("Clean up NPC copies")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupNpcCopies("button", false); RE::DebugNotification(std::format("Director Editor: removed {} NPC copies", n).c_str()); });
+            Tip("Remove leftover duplicates of NPCs (AI off).");
+            if (Button("Clean up NPC copies (wide)")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupNpcCopies("button, wide", true); RE::DebugNotification(std::format("Director Editor: removed {} NPC copies (wide)", n).c_str()); });
+            Tip("Remove any runtime copy of a loaded NPC.");
+            if (Button("Clean up copies of my character")) SKSE::GetTaskInterface()->AddTask([] { const int n = CleanupLeftovers("button"); RE::DebugNotification(std::format("Director Editor: removed {} copies", n).c_str()); });
+            Tip("Remove duplicate copies of your character around here.");
+        }
+        if (g_saved.valid) {
+            Separator();
+            TextWrapped("Saved starting place: %s (%.0f, %.0f, %.0f)", (g_saved.interior ? g_saved.cellEd : g_saved.wsEd).c_str(), g_saved.x, g_saved.y, g_saved.z);
+            if (!g_play.load() && !g_busy.load()) {
+                if (Button("Return to saved start")) { g_origin = g_saved; g_traveled = true; ReturnHome(); }
+                SameLine(); if (Button("Forget saved start")) ClearStart();
+            }
+        }
+    }
+    void __stdcall RenderPageAlign() {
+        using namespace ImGuiMCP;
+        bool on = g_contactOn.load() && g_canalOn.load();
+        if (Checkbox("Auto-align everyone", &on)) { g_contactOn = on; g_canalOn = on; }
+        Tip("One switch. Applies the recorded scale, puts every actor on the surface under them, and lines partners up with the PPA mouth / vagina / anus paths.");
+        TextWrapped("How it works: the recorded size of each actor is applied, then every actor is checked against the surface under them (floor, bed, ground). If all actors are off by about the same amount, that is treated as a recording or height offset and left alone. Only differences between actors are corrected, in small steps. Actors in the same scene get small corrections; other actors are only corrected when they are close to the surface.");
+        TextWrapped("The log (Editor log, lines starting 'Contact:' and 'Canal:') shows what was measured and moved.");
+    }
+    void __stdcall RenderPageFaces() {
+        using namespace ImGuiMCP;
+        bool pf = g_playFace.load(); if (Checkbox("Play faces and lips", &pf)) g_playFace = pf; Tip("Play back the recorded face from the recording.");
+        bool fg0 = g_faceG[0].load(), fg1 = g_faceG[1].load(), fg2 = g_faceG[2].load(), fg3 = g_faceG[3].load();
+        if (Checkbox("Expressions", &fg0)) g_faceG[0] = fg0;
+        if (Checkbox("Modifiers (eyes, brows)", &fg1)) g_faceG[1] = fg1;
+        if (Checkbox("Phonemes (lip shapes)", &fg2)) g_faceG[2] = fg2;
+        if (Checkbox("Custom (other mods)", &fg3)) g_faceG[3] = fg3;
+        Separator();
+        bool pb = g_poseBones.load(); if (Checkbox("Move bones from recording", &pb)) g_poseBones = pb; Tip("Experimental. Poses the stand-in's skeleton from the recorded bone rotations.");
+        bool ph = g_physBones.load(); if (Checkbox("Copy genital / mouth / soft bones", &ph)) g_physBones = ph; Tip("Copies position and scale of genital, mouth and soft-body bones so recorded penetration and BJ physics shapes show.");
+        bool fb = g_fullBones.load(); if (Checkbox("Copy all bone positions and scale", &fb)) g_fullBones = fb; Tip("Can stretch bodies. Off means rotations only (plus the bones above).");
+    }
+    void __stdcall RenderPageDebug() {
+        using namespace ImGuiMCP;
+        { std::lock_guard<std::mutex> lk(g_mx); Text("Player track: %d samples, %d bones", (int)g_track.size(), (int)g_trackBones.size()); }
+        TextWrapped("Logs are in Documents\\My Games\\Skyrim Special Edition\\SKSE\\DirectorMode_Editor\\DirectorMode_Editor.log");
+        TextWrapped("Camera playback is the first test: it shows whether the game accepts the recorded camera path.");
     }
 }
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.28.0 loaded");
+    Log("Director Mode: Editor 0.29.0 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -2173,13 +2312,18 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
         }
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             EvSet("DirectorMode_PlaybackActive", false);
-            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.28.0\n"; }
+            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.29.0\n"; }
             Rescan();
             LoadStart();
             if (SKSEMenuFramework::IsInstalled()) {
                 SKSEMenuFramework::SetSection("Director Mode: Editor");
-                SKSEMenuFramework::AddSectionItem("Playback", RenderPanel);
+                SKSEMenuFramework::AddSectionItem("Playback", RenderPagePlayback);
+                SKSEMenuFramework::AddSectionItem("Actors and gear", RenderPageActors);
+                SKSEMenuFramework::AddSectionItem("Alignment", RenderPageAlign);
+                SKSEMenuFramework::AddSectionItem("Faces and bones", RenderPageFaces);
+                SKSEMenuFramework::AddSectionItem("Debug", RenderPageDebug);
                 g_radialWin = SKSEMenuFramework::AddWindow(RenderRadial, true);
+                g_newTimeWin = SKSEMenuFramework::AddWindow(RenderNewTimeline, false);
                 g_timeWin = SKSEMenuFramework::AddWindow(RenderTimeline, true);   // blocking window = the mouse cursor is shown; game pausing is switched off separately (see RenderTimeline)
                 SKSEMenuFramework::AddInputEvent(OnRadialKey);
                 EvSet("DirectorMode_RadialOwner", true);

@@ -2,9 +2,11 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.28.0)
+## Existing features (as of 0.29.0)
 - Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
-- Timeline window (0.24): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
+- New timeline (0.29): a bar at the bottom of the screen, drawn over the game, that opens by itself when playback starts and never pauses anything. Has its own mouse pointer (moves with the mouse unless Shift is held), a scrub bar, Pause/Resume, -5 s/+5 s, 0.5x/1x/2x and Stop. Uses no keys.
+- Menu pages (0.29): Playback, Actors and gear, Alignment, Faces and bones, Debug, each with short labels and hover tips.
+- Timeline window (0.24, the old one, kept for comparison; it pauses the world while open): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
 - Camera system, step 1 (0.24, fixed in 0.25): recorded camera, free fly, first person, behind locked, behind with lag (rubber band), side left/right, face cam, with distance, height, aim height (face/chest/hips/feet), orbit and lag time. The rigs follow the recorded player track. Camera axes are fixed (forward +Y, up +Z, checked against a real recording).
 - Free fly (0.25): our own fly camera that starts from the current view. Hold Shift and move the mouse to look (the mouse is a normal mouse otherwise, as in Photo Mode); Shift + left mouse button = up, Shift + right mouse button = down; W A S D move; speed slider. No other keys are used (keys are scarce in the modlist).
 - Your real character is hidden during playback (0.25.1): her model is hidden and shown again when playback ends or the zone changes. She is NOT moved (0.25 moved her away, which stopped the world loading around the scene). Checkbox in the panel turns it off.
@@ -31,6 +33,13 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.29.0
+- Recorded size (scale) of every actor is now applied on playback, so partners are the same size as in the recording (SexLab resizes actors at the start of a scene).
+- Surface contact rewritten: the downward ray ignores actors (their capsules were being read as floor, which floated everyone 2 to 3 ft up in 0.28.0), rejects hits that start inside geometry, and measures real depth. Comparative logic: if every actor is off by about the same amount it is treated as a systematic offset and left alone; only differences between actors are corrected, in small steps (scene actors up to 12 units, others up to 6 and only when close).
+- Canal alignment: the tip node of the penis is found by name (Genital, Penis, Schlong, SOS) and farthest from the pelvis; the log lists the nodes found and the distance from the tip to the nearest canal path.
+- New timeline (see above). The old timeline stays.
+- Menu split into pages; height, canal-limit and margin sliders removed: one "Auto-align everyone" switch replaces the manual controls.
 
 ### 0.28.0
 - Surface contact (new): every stand-in is checked against the surface under its body (floor, bed, ground, cliff) with a physics ray and nudged until its lowest body part rests on it. Nothing pokes through, nothing floats, whatever SexLab or the heel fix did to the height. Checkbox plus a "Surface margin" slider. The log shows the first "Contact:" corrections.

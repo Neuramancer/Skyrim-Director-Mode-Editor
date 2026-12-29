@@ -2,8 +2,10 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.29.0)
+## Existing features (as of 0.30.0)
 - Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
+- Attached parts (0.30, needs Recorder build 36): ovipositors, tentacles, tails and other meshes or nodes that scripts show, hide or scale are shown, hidden and scaled the same way on the stand-ins. The log line "Attach: actor ..." says how many recorded parts were found on the stand-in and lists missing ones.
+- Light on the camera (0.30): a plain light from the game's own lights follows the camera during playback (checkbox and "Next light" button on the Playback page; the log says which light is used). Removed when playback ends.
 - New timeline (0.29): a bar at the bottom of the screen, drawn over the game, that opens by itself when playback starts and never pauses anything. Has its own mouse pointer (moves with the mouse unless Shift is held), a scrub bar, Pause/Resume, -5 s/+5 s, 0.5x/1x/2x and Stop. Uses no keys.
 - Menu pages (0.29): Playback, Actors and gear, Alignment, Faces and bones, Debug, each with short labels and hover tips.
 - Timeline window (0.24, the old one, kept for comparison; it pauses the world while open): scrubber, play/pause/stop, -5 s/+5 s, speed buttons, camera bookmarks (kept while the game runs).
@@ -33,6 +35,14 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
 
 ## Version history
+
+### 0.30.0
+- Light on the camera (new), with a "Next light" button to try other candidates.
+- Attached parts (new): reads the `att` list of Recorder build 36 and shows / hides / scales those nodes on the stand-ins; logs which parts could not be found.
+- Partners are no longer moved sideways by the canal alignment (0.29.0 pushed the male partner 12 units into Trixy's head). The distance from the penis tip to the nearest mouth / vagina / anus path is only logged.
+- Surface contact: creatures are left out of the comparison (they measured 30 units off and spoiled the common value); your character is always brought onto the surface directly (she was left floating in the spider scene).
+- Cheek, nose and throat bones are copied too (BJ Physics moves them).
+- The log now notes every scale change with its time.
 
 ### 0.29.0
 - Recorded size (scale) of every actor is now applied on playback, so partners are the same size as in the recording (SexLab resizes actors at the start of a scene).

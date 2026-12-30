@@ -2,7 +2,7 @@
 
 In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is a separate mod: it never needs the Recorder installed, and the two only share files (recordings in `Documents\My Games\Skyrim Special Edition\SKSE\DirectorModeRecordings`). Requires SKSE and the SKSE Menu Framework.
 
-## Existing features (as of 0.30.0)
+## Existing features (as of 0.31.0)
 - Radial menu (0.24): press Shift+R. Rings: Recording (start/stop, marker, clear markers, skin dump; needs Recorder build 29), Playback (play/stop, pause, slower, faster, timeline), Camera (modes), Tools (clean up copies, restore NPCs, settings panel). Click the middle or press Esc to close. It replaces the old keyboard shortcuts of the Recorder (they switch off while the Editor is installed).
 - Attached parts (0.30, needs Recorder build 36): ovipositors, tentacles, tails and other meshes or nodes that scripts show, hide or scale are shown, hidden and scaled the same way on the stand-ins. The log line "Attach: actor ..." says how many recorded parts were found on the stand-in and lists missing ones.
 - Light on the camera (0.30): a plain light from the game's own lights follows the camera during playback (checkbox and "Next light" button on the Playback page; the log says which light is used). Removed when playback ends.
@@ -33,8 +33,18 @@ In-game companion to Director Mode: Recorder for Skyrim SE/AE (1.6.1170). It is 
 - Stand-in actor: a copy of your character follows the recorded player's path (position and facing) and, experimentally, her bones, during playback.
 - Camera playback: takes over the game camera and plays the recorded camera path, with pause, time slider and speed.
 - Log file: `SKSE\DirectorMode_Editor\DirectorMode_Editor.log`.
+- Live SexLab scenes (0.31): where the recording has a SexLab scene, SexLab itself plays it on the stand-ins (same animation and stage), so PPA, BJ Physics, lip sync and voices behave as in the live game. The recorded bone playback stays as the fallback.
+- Controls panel on the timeline bar (0.31): move pad (up / left / forward-back round button / right / down), scene buttons, camera light sliders and camera modes.
 
 ## Version history
+
+### 0.31.0
+- NEW: live SexLab bridge. When the playhead enters a recorded SexLab scene the Editor starts a real SexLab thread on the stand-ins (forced to the recorded animations, no beds), centred on a marker at the recorded position, and follows the recording's stage and animation changes. If any SexLab call fails the log says why and the bone playback keeps driving the actors. Playback end, moving before the scene, or switching Live off ends the SexLab scene.
+- NEW: "Controls" button on the timeline bar opens a panel: Move (scene or one actor: up, left, round forward/back button, right, down, turn, reset), Scene (live on/off, hold at end, stage back/forward, animation back/forward, random, swap positions, next actor, follow recording), Light and camera (light on/off, brightness, colour, saturation, camera modes, fly speed). No new keys.
+- NEW: camera light brightness / colour / saturation sliders (replace "Next light"), in the panel and the Playback menu page.
+- FIX: giant creatures (for example giant spiders) now pick the stand-in whose name matches the recorded actor, so they no longer sink or get the wrong scale.
+- FIX: RaceMenu overlay nodes ("[Ovl") no longer use up the attached-parts list.
+- Honest limits: "Animation" buttons cycle only the animations of the recorded scene; one-actor adjust uses SexLab's own 0.5-unit steps; the SexLab bridge is untested until the first run.
 
 ### 0.30.0
 - Light on the camera (new), with a "Next light" button to try other candidates.

@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <format>
@@ -116,6 +118,14 @@ namespace {
                                   // how many more bone keys may be kept in memory while loading
     struct ActState { std::int64_t v[7] = {}; std::vector<std::array<std::int64_t, 8>> b; std::vector<std::int64_t> f[4]; };
 
+    // SexLab scenes in the recording (from the Recorder's "scene" events): one span per scene, with every stage / animation change inside it.
+    struct SceneStage { std::int64_t t = 0; std::string anim; int stage = 1; };
+    struct SceneSpan { std::string thread; std::int64_t t0 = 0, t1 = INT64_MAX; std::vector<std::uint32_t> ids; std::vector<SceneStage> stages; };
+    std::vector<SceneSpan> g_spans;            // guarded by g_mx
+    std::atomic<int> g_spansVer{ 0 };
+    std::vector<SceneSpan> g_loadSpans;        // filled while a file is read
+    std::map<std::string, int> g_loadOpen;     // thread id -> index of its open span in g_loadSpans
+
     // Where the recording happened (from the Recorder's first "place" line).
     struct Place { bool valid = false, interior = false; std::string cellEd, wsEd, cellName, wsName, cellQ; double x = 0, y = 0, z = 0; };
     Place g_place;
@@ -207,8 +217,28 @@ namespace {
         if (!bv.empty() && bv.size() % 8 == 0) { k.hasB = true; k.b.resize(bv.size() / 8); for (std::size_t i = 0; i < k.b.size(); i++) for (int q = 0; q < 8; q++) k.b[i][q] = (float)bv[i * 8 + q]; }
         if (pi.keys.size() < 20000) pi.keys.push_back(std::move(k));
     }
+    void NoteScene(const char* line, std::size_t n, bool isMod) {
+        std::string l(line, n);
+        std::string on, th; std::int64_t t = (std::int64_t)JsonNum(l, "t");
+        if (isMod) { if (JsonStr(l, "name") != "AnimationEnd") return; on = "AnimationEnd"; th = JsonStr(l, "s"); }
+        else { on = JsonStr(l, "on"); th = JsonStr(l, "thread"); }
+        int idx = -1; { auto it = g_loadOpen.find(th); if (it != g_loadOpen.end()) idx = it->second; }
+        if (on == "AnimationEnd") { if (idx >= 0) { g_loadSpans[idx].t1 = t; g_loadOpen.erase(th); } return; }
+        if (on != "AnimationStart" && on != "StageStart" && on != "AnimationChange") return;
+        if (on == "AnimationStart" && idx >= 0) { g_loadSpans[idx].t1 = t; g_loadOpen.erase(th); idx = -1; }
+        if (idx < 0) {
+            if (g_loadSpans.size() >= 500) return;
+            SceneSpan sp; sp.thread = th; sp.t0 = t;
+            for (double d : JsonNums(l, "actors")) sp.ids.push_back((std::uint32_t)d);
+            g_loadSpans.push_back(std::move(sp)); idx = (int)g_loadSpans.size() - 1; g_loadOpen[th] = idx;
+        }
+        SceneStage ss; ss.t = t; ss.anim = JsonStr(l, "anim"); ss.stage = (int)JsonNum(l, "stage");
+        if (g_loadSpans[idx].stages.size() < 2000) g_loadSpans[idx].stages.push_back(std::move(ss));
+    }
     void NoteActor(const char* line, std::size_t n) {
         if (n < 20 || line[0] != '{') return;
+        if (std::strncmp(line, "{\"ev\":\"scene\"", 13) == 0) { NoteScene(line, n, false); return; }
+        if (std::strncmp(line, "{\"ev\":\"mod\"", 11) == 0) { if (std::strstr(line, "AnimationEnd")) NoteScene(line, n, true); return; }
         if (std::strncmp(line, "{\"ev\":\"prop", 13) == 0) { NoteProp(line, n); return; }
         if (std::strncmp(line, "{\"ev\":\"actor\"", 13) == 0) {
             std::string l(line, n);
@@ -268,7 +298,7 @@ namespace {
             if (!names.empty()) g_loadSkel[sid] = names;
         }
     }
-    void StartTrack() { g_loadProps.clear(); g_loadActors.clear(); g_winCount.clear(); g_boneBudget = 40000; g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadSkel.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
+    void StartTrack() { g_loadSpans.clear(); g_loadOpen.clear(); g_loadProps.clear(); g_loadActors.clear(); g_winCount.clear(); g_boneBudget = 40000; g_loadTrackBuf.clear(); g_loadBones.clear(); g_loadSkel.clear(); g_loadPlayerId = 0; g_loadTrack = &g_loadTrackBuf; }
     void FinishTrack() {
         g_loadTrack = nullptr;
         if (auto it = g_loadSkel.find(g_loadPlayerId ? g_loadPlayerId : 0x14u); it != g_loadSkel.end()) g_loadBones = it->second;
@@ -280,6 +310,9 @@ namespace {
         g_actors.clear();
         for (auto& kv : g_loadActors) if (kv.second.pc || kv.second.keys.size() >= 2) g_actors[kv.first] = std::move(kv.second);
         g_loadActors.clear(); g_actorBones = g_loadSkel;
+        g_spans = std::move(g_loadSpans); g_loadSpans.clear(); g_loadOpen.clear();
+        std::sort(g_spans.begin(), g_spans.end(), [](const SceneSpan& a, const SceneSpan& b) { return a.t0 < b.t0; });
+        g_spansVer++;
     }
 
     // A sample line: {"t":N,[extra keys,]"cam":[x,y,z,qx,qy,qz,qw],...}
@@ -852,9 +885,11 @@ namespace {
     }
     void ApplyOutfit(RE::Actor* a, double sec, std::uint32_t id, OutfitState& st);
     void ApplyAtt(RE::Actor* a, double sec, std::uint32_t id);
+    bool IsLiveActor(std::uint32_t id);   // true while a live SexLab scene owns this stand-in (key 0 = your character)
     void UpdateStandIn(double sec) {   // game thread, inside Tick
         auto ref = g_standIn.get(); if (!ref) return;
         auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) return;
+        if (IsLiveActor(0)) return;   // SexLab is moving her: leave position, bones, face and gear alone
         float v[7]; std::vector<std::array<float, 8>> bones; g_lastSec = sec;
         if (!SampleTrack(sec, v, bones)) return;
         { const auto ad = AdjOf(0); a->SetPosition(RE::NiPoint3{ v[0] + ad[0], v[1] + ad[1], v[2] + g_zOffPl.load() + ad[2] }, true); }
@@ -925,6 +960,7 @@ namespace {
             const auto p1 = e.rfind('|'); if (p1 == std::string::npos || p1 == 0) continue;
             const auto p0 = e.rfind('|', p1 - 1); if (p0 == std::string::npos) continue;
             const std::string nm = e.substr(0, p0);
+            if (nm.find("[Ovl") != std::string::npos || nm.find("[ovl") != std::string::npos) continue;   // RaceMenu overlay slots
             const int hid = std::atoi(e.c_str() + p0 + 1); const float sc = (float)std::atof(e.c_str() + p1 + 1);
             auto* nd = root->GetObjectByName(nm.c_str());
             if (!nd) { missing++; if (miss.size() < 300) { miss += nm; miss += "; "; } continue; }
@@ -1036,9 +1072,9 @@ namespace {
         return n;
     }
     // A recorded actor whose own base form does not exist in this save (temporary "FF" forms): borrow a plain NPC of the same race and sex.
-    RE::TESNPC* FallbackNpc(const std::string& raceName, int sex) {
+    RE::TESNPC* FallbackNpc(const std::string& raceName, int sex, const std::string& npcName = std::string()) {
         static std::map<std::string, RE::TESNPC*> cache;
-        const std::string key = raceName + "/" + std::to_string(sex);
+        const std::string key = raceName + "/" + std::to_string(sex) + "/" + npcName;
         if (auto it = cache.find(key); it != cache.end()) return it->second;
         RE::TESNPC* best = nullptr; int bestScore = -1;
         auto dh = RE::TESDataHandler::GetSingleton();
@@ -1047,6 +1083,7 @@ namespace {
                 if (!n || n->IsPlayerRef()) continue;
                 auto* r = n->GetRace(); if (!r || !r->GetName() || raceName != r->GetName()) continue;
                 int sc = 1;
+                if (!npcName.empty() && n->GetName() && npcName == n->GetName()) sc += 30;   // the giant spider keeps its own body, size and animations
                 if (sex >= 0 && (n->GetSex() == RE::SEX::kFemale ? 1 : 0) == sex) sc += 4;
                 if (!n->IsUnique()) sc += 2;
                 if (!n->IsEssential()) sc += 1;
@@ -1091,17 +1128,17 @@ namespace {
         if ((int)cands.size() > room) cands.resize(room > 0 ? room : 0);
         int made = 0, hid = 0;
         for (auto& c : cands) {
-            std::string bq, race; int sex = -1; std::vector<std::string> bones;
+            std::string bq, race, nm; int sex = -1; std::vector<std::string> bones;
             {
                 std::lock_guard<std::mutex> lk(g_mx);
-                auto& ai = g_actors[c.id]; bq = ai.bq; race = ai.race; sex = ai.sex;
+                auto& ai = g_actors[c.id]; bq = ai.bq; race = ai.race; sex = ai.sex; nm = ai.name;
                 if (auto it = g_actorBones.find(c.id); it != g_actorBones.end()) bones = it->second;
             }
             auto* f = FormFromQ(bq); auto* npc = f ? f->As<RE::TESNPC>() : nullptr;
             if (!npc) {
-                npc = FallbackNpc(race, sex);
+                npc = FallbackNpc(race, sex, nm);
                 if (!npc) { Log("Crowd: base form not found for " + bq + " and no " + race + " NPC to borrow"); g_retired[c.id] = NowSec() + 1e6; continue; }
-                Log(std::format("Crowd: {} is not in this save, using a stand-in {} ({:X})", bq, race, npc->GetFormID()));
+                Log(std::format("Crowd: {} is not in this save, using a stand-in {} '{}' ({:X}) for recorded '{}'", bq, race, npc->GetName() ? npc->GetName() : "", npc->GetFormID(), nm));
             }
             auto ref = pc->PlaceObjectAtMe(npc, false);
             if (!ref) continue;
@@ -1177,6 +1214,7 @@ namespace {
         for (auto& c : g_crowd) {
             auto ref = c.h.get(); if (!ref) continue;
             auto a = ref->As<RE::Actor>(); if (!a || !a->Is3DLoaded()) continue;
+            if (IsLiveActor(c.id)) continue;
             if (g_dress.load() && NowSec() - c.born > 1.5) { ApplyOutfit(a, sec, c.id, c.out); ApplyAtt(a, sec, c.id); }
             float v[7]; std::vector<std::array<float, 8>> bones; bool ok;
             { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); ok = it != g_actors.end() && SampleKeys(it->second.keys, sec, v, bones); }
@@ -1187,6 +1225,360 @@ namespace {
             { std::vector<float> fc[4]; bool okf; { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); okf = it != g_actors.end() && SampleFace(it->second.keys, sec, fc); } if (okf) ApplyFace(a, fc); }
             if (g_poseBones.load()) PoseBones(a, c.keys, bones);
         }
+    }
+
+    // ================= Live SexLab scenes =================
+    // A recorded SexLab scene can be played by SexLab itself on the stand-ins: the same animation and stage, started through SexLab's own API, so SexLab,
+    // PPA, BJ Physics, lip sync and the rest drive the bodies exactly as in the game. The recorded bone playback stays as the fallback: it keeps driving
+    // an actor until SexLab has really started the scene, and takes over again if anything fails.
+    using BSObj = RE::BSTSmartPointer<RE::BSScript::Object>;
+    using VArr = RE::BSScrapArray<RE::BSScript::Variable>;
+    struct FnCb : RE::BSScript::IStackCallbackFunctor {
+        std::function<void(RE::BSScript::Variable&)> fn;
+        explicit FnCb(std::function<void(RE::BSScript::Variable&)> f) : fn(std::move(f)) {}
+        void operator()(RE::BSScript::Variable a_result) override { if (fn) fn(a_result); }
+        void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
+    };
+    struct FnArgs : RE::BSScript::IFunctionArguments {
+        std::function<bool(VArr&)> f;
+        explicit FnArgs(std::function<bool(VArr&)> fn) : f(std::move(fn)) {}
+        bool operator()(VArr& dst) const override { return f ? f(dst) : false; }
+    };
+    bool VmCall(const BSObj& obj, const char* fn, std::function<bool(VArr&)> args, std::function<void(RE::BSScript::Variable&)> cb) {
+        auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+        if (!vm || !obj) return false;
+        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> c;
+        if (cb) c = RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor>(new FnCb(std::move(cb)));
+        BSObj o = obj;
+        return vm->DispatchMethodCall(o, fn, new FnArgs(std::move(args)), c);
+    }
+    BSObj BindForm(RE::TESForm* f, const char* cls) {
+        BSObj out;
+        auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+        if (!vm || !f) return out;
+        auto* pol = vm->GetObjectHandlePolicy(); if (!pol) return out;
+        const auto h = pol->GetHandleForObject(f->GetFormType(), f);
+        if (h == pol->EmptyHandle()) return out;
+        vm->FindBoundObject(h, cls, out);
+        return out;
+    }
+    struct LiveShared {
+        std::mutex mx;
+        BSObj sexlab, thread, ctrl;
+        std::vector<BSObj> anims;
+        std::atomic<bool> stepDone{ false }, fail{ false }, cmdBusy{ false };
+        std::string err;
+    };
+    struct LiveStep { std::string label; std::function<bool()> go; };
+    struct LiveCmd { std::string fn; std::function<bool(VArr&)> args; };
+    struct LiveThread {
+        int span = -1;
+        int state = 0;                  // 0 waiting for actors, 1 starting, 2 running, 3 failed, 4 ended
+        bool cancel = false;
+        std::string thread;
+        std::vector<std::uint32_t> keys;   // stand-in keys in SexLab position order (0 = your character)
+        std::vector<std::string> animNames;
+        std::shared_ptr<LiveShared> sh;
+        std::vector<LiveStep> steps; int step = 0; bool waiting = false;
+        double seen = 0, stepAt = 0, readyAt = 0, lastCmd = 0;
+        std::vector<std::uint32_t> actorIds;   // game form ids of the stand-ins
+        std::uint32_t markerId = 0;
+        float base[3] = {}, baseYaw = 0, off[3] = {}, yawOff = 0;
+        bool centerDirty = false; double centerAt = 0;
+        int curAnim = -1, curStage = 0, followEv = -1; bool follow = true;
+        std::deque<LiveCmd> cmds;
+        std::string animNow;
+        int adjActor = 0;
+    };
+    std::vector<LiveThread> g_live;
+    std::atomic<bool> g_liveOn{ true }, g_liveHold{ false };
+    std::atomic<int> g_liveSel{ 0 };
+    std::atomic<int> g_liveReq{ 0 };   // one-shot requests from the controls: 1 next stage, 2 previous stage, 3 next animation, 4 previous animation, 5 random animation, 6 reset offsets, 7 swap positions, 8 next actor to adjust, 9 follow the recording again
+    std::atomic<float> g_padX{ 0.f }, g_padY{ 0.f }, g_padZ{ 0.f }, g_padR{ 0.f };   // held direction buttons: -1, 0 or 1 (right, forward, up, turn clockwise)
+    std::atomic<int> g_padTarget{ 0 };   // 0 = the whole scene, 1 = the actor SexLab is adjusting
+    std::mutex g_liveMx; std::string g_liveInfo; bool g_liveFollowUi = true;
+    std::uint32_t KeyOfRecorded(std::uint32_t rid) {   // recorded id -> stand-in key (your character is 0)
+        std::lock_guard<std::mutex> lk(g_mx);
+        auto it = g_actors.find(rid);
+        if (it != g_actors.end() && it->second.pc) return 0u;
+        return rid;
+    }
+    RE::Actor* LiveActorFor(std::uint32_t key) {
+        if (key == 0) { auto r = g_standIn.get(); return r ? r->As<RE::Actor>() : nullptr; }
+        for (auto& c : g_crowd) if (c.id == key) { auto r = c.h.get(); return r ? r->As<RE::Actor>() : nullptr; }
+        return nullptr;
+    }
+    bool IsLiveActor(std::uint32_t key) {
+        for (auto& lt : g_live) if ((lt.state == 1 || lt.state == 2) && std::find(lt.keys.begin(), lt.keys.end(), key) != lt.keys.end()) return true;
+        return false;
+    }
+    bool RecordedPose(std::uint32_t key, double sec, float v[7]) {
+        std::vector<std::array<float, 8>> b;
+        if (key == 0) return SampleTrack(sec, v, b);
+        std::lock_guard<std::mutex> lk(g_mx);
+        auto it = g_actors.find(key); if (it == g_actors.end()) return false;
+        return SampleKeys(it->second.keys, sec, v, b);
+    }
+    void LiveFail(LiveThread& lt, const std::string& why) {
+        Log(std::format("Live scene (thread {}): {} - the recorded bone playback keeps driving these actors", lt.thread, why));
+        lt.state = 3;
+        for (auto id : lt.actorIds) if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id)) a->EnableAI(false);
+    }
+    void LiveSend(LiveThread& lt, const char* fn, std::function<bool(VArr&)> args) {
+        if (lt.cmds.size() > 8) return;
+        lt.cmds.push_back({ fn, std::move(args) });
+    }
+    std::function<bool(VArr&)> ArgNone() { return [](VArr& d) { d.resize(0); return true; }; }
+    std::function<bool(VArr&)> ArgInt(int v) { return [v](VArr& d) { d.resize(1); d[0].SetSInt(v); return true; }; }
+    std::function<bool(VArr&)> ArgBool(bool v) { return [v](VArr& d) { d.resize(1); d[0].SetBool(v); return true; }; }
+    std::function<bool(VArr&)> ArgBool2(bool a, bool b) { return [a, b](VArr& d) { d.resize(2); d[0].SetBool(a); d[1].SetBool(b); return true; }; }
+    void LiveEnd(LiveThread& lt, const char* why) {
+        if (lt.state == 2 && lt.sh && lt.sh->ctrl) {
+            auto sh = lt.sh;
+            VmCall(sh->ctrl, "EndAnimation", ArgBool(true), [sh](RE::BSScript::Variable&) {});
+        }
+        for (auto id : lt.actorIds) if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id)) a->EnableAI(false);
+        if (lt.markerId) { if (auto* m = RE::TESForm::LookupByID<RE::TESObjectREFR>(lt.markerId)) { m->Disable(); m->SetDelete(true); } lt.markerId = 0; }
+        Log(std::format("Live scene (thread {}) ended: {}", lt.thread, why));
+        lt.state = 4;
+    }
+    void LiveBuildSteps(LiveThread& lt) {
+        auto sh = lt.sh;
+        auto fail = [sh](const std::string& e) { { std::lock_guard<std::mutex> lk(sh->mx); sh->err = e; } sh->fail = true; sh->stepDone = true; };
+        auto done = [sh] { sh->stepDone = true; };
+        sh->anims.assign(lt.animNames.size(), BSObj{});
+        lt.steps.push_back({ "bind SexLab", [sh, fail, done] {
+            auto* dh = RE::TESDataHandler::GetSingleton();
+            auto* f = dh ? dh->LookupForm(0xD62, "SexLab.esm") : nullptr;
+            if (!f) { fail("SexLab.esm form D62 not found: is SexLab installed?"); return true; }
+            auto o = BindForm(f, "SexLabFramework");
+            if (!o) { fail("the SexLab framework script is not running on that quest"); return true; }
+            sh->sexlab = o; done(); return true; } });
+        for (std::size_t i = 0; i < lt.animNames.size(); i++) {
+            const std::string nm = lt.animNames[i];
+            lt.steps.push_back({ "find animation " + nm, [sh, fail, done, nm, i] {
+                auto nameArg = [nm](VArr& d) { d.resize(1); d[0].SetString(nm); return true; };
+                return VmCall(sh->sexlab, "GetAnimationByName", nameArg, [sh, fail, done, nm, i, nameArg](RE::BSScript::Variable& v) {
+                    if (v.IsObject() && !v.IsNoneObject()) { auto o = v.GetObject(); if (o) { sh->anims[i] = o; done(); return; } }
+                    VmCall(sh->sexlab, "GetCreatureAnimationByName", nameArg, [sh, fail, done, nm, i](RE::BSScript::Variable& v2) {
+                        if (v2.IsObject() && !v2.IsNoneObject()) { auto o = v2.GetObject(); if (o) { sh->anims[i] = o; done(); return; } }
+                        fail("SexLab has no animation called '" + nm + "'");
+                    });
+                }); } });
+        }
+        lt.steps.push_back({ "new thread", [sh, fail, done] {
+            return VmCall(sh->sexlab, "NewThread", [](VArr& d) { d.resize(1); d[0].SetFloat(90.0f); return true; },
+                [sh, fail, done](RE::BSScript::Variable& v) {
+                    if (v.IsObject() && !v.IsNoneObject()) { auto o = v.GetObject(); if (o) { sh->thread = o; done(); return; } }
+                    fail("SexLab has no free thread (is another scene still running?)"); }); } });
+        for (auto fid : lt.actorIds) {
+            lt.steps.push_back({ std::format("add actor {:X}", fid), [sh, fail, done, fid] {
+                auto* a = RE::TESForm::LookupByID<RE::Actor>(fid);
+                if (!a) { fail("a stand-in disappeared"); return true; }
+                return VmCall(sh->thread, "AddActor", [a](VArr& d) { d.resize(4); RE::Actor* ap = a; d[0].Pack(ap); d[1].SetBool(false); d[2].SetNone(); d[3].SetBool(false); return true; },
+                    [sh, fail, done, fid](RE::BSScript::Variable& v) {
+                        if (v.IsInt() && v.GetSInt() < 0) { fail(std::format("SexLab refused actor {:X} (not a valid scene actor)", fid)); return; }
+                        done(); }); } });
+        }
+        lt.steps.push_back({ "no beds", [sh, fail, done] { return VmCall(sh->thread, "DisableBedUse", ArgBool(true), [done](RE::BSScript::Variable&) { done(); }); } });
+        lt.steps.push_back({ "set animations", [sh, fail, done] {
+            return VmCall(sh->thread, "SetForcedAnimations", [sh](VArr& d) {
+                auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton(); if (!vm) return false;
+                RE::BSTSmartPointer<RE::BSScript::Array> arr;
+                if (!vm->CreateArray(RE::BSScript::TypeInfo::RawType::kObject, "sslBaseAnimation", (std::uint32_t)sh->anims.size(), arr) || !arr) return false;
+                for (std::size_t i = 0; i < sh->anims.size(); i++) (*arr)[(std::uint32_t)i].SetObject(sh->anims[i]);
+                d.resize(1); d[0].SetArray(arr); return true; },
+                [done](RE::BSScript::Variable&) { done(); }); } });
+        lt.steps.push_back({ "first animation", [sh, fail, done] {
+            return VmCall(sh->thread, "SetStartingAnimation", [sh](VArr& d) { d.resize(1); d[0].SetObject(sh->anims.empty() ? BSObj{} : sh->anims[0]); return true; },
+                [done](RE::BSScript::Variable&) { done(); }); } });
+        const std::uint32_t mid = lt.markerId;
+        lt.steps.push_back({ "centre", [sh, fail, done, mid] {
+            auto* m = RE::TESForm::LookupByID<RE::TESObjectREFR>(mid);
+            if (!m) { fail("the scene centre marker vanished"); return true; }
+            return VmCall(sh->thread, "CenterOnObject", [m](VArr& d) { d.resize(2); RE::TESObjectREFR* mp = m; d[0].Pack(mp); d[1].SetBool(false); return true; },
+                [done](RE::BSScript::Variable&) { done(); }); } });
+        lt.steps.push_back({ "start", [sh, fail, done] {
+            return VmCall(sh->thread, "StartThread", ArgNone(), [sh, fail, done](RE::BSScript::Variable& v) {
+                if (v.IsObject() && !v.IsNoneObject()) { auto o = v.GetObject(); if (o) { sh->ctrl = o; done(); return; } }
+                fail("SexLab would not start the scene (its own log says why)"); }); } });
+    }
+    void LiveSetMarker(LiveThread& lt) {
+        auto* m = lt.markerId ? RE::TESForm::LookupByID<RE::TESObjectREFR>(lt.markerId) : nullptr; if (!m) return;
+        const float yaw = lt.baseYaw + lt.yawOff;
+        const float fx = std::sin(yaw), fy = std::cos(yaw), rx = std::cos(yaw), ry = -std::sin(yaw);
+        m->SetPosition(RE::NiPoint3{ lt.base[0] + rx * lt.off[0] + fx * lt.off[1], lt.base[1] + ry * lt.off[0] + fy * lt.off[1], lt.base[2] + lt.off[2] });
+        m->data.angle.z = yaw;
+    }
+    void UpdateLive(double sec, double dt) {   // game thread, inside Tick
+        static std::vector<SceneSpan> spans; static int ver = -1;
+        std::int64_t t0ms = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            if (g_cam.empty()) return;
+            t0ms = g_cam.front().t;
+            if (ver != g_spansVer.load()) { spans = g_spans; ver = g_spansVer.load(); }
+        }
+        if (spans.empty() && g_live.empty()) return;
+        auto pc = RE::PlayerCharacter::GetSingleton(); if (!pc) return;
+        const double now = NowSec();
+        const std::int64_t t = t0ms + (std::int64_t)(sec * 1000.0);
+        auto active = [&](int si) { return si >= 0 && si < (int)spans.size() && t >= spans[si].t0 && t < spans[si].t1; };
+        // 1. end scenes that are over (or when the switch is turned off); forget finished ones
+        for (auto& lt : g_live) {
+            if (lt.state > 2) continue;
+            const bool beforeStart = lt.span < 0 || lt.span >= (int)spans.size() || t < spans[lt.span].t0;
+            const bool afterEnd = lt.span >= 0 && lt.span < (int)spans.size() && t >= spans[lt.span].t1;
+            const bool held = g_liveHold.load() && afterEnd && lt.state == 2;
+            if (!g_liveOn.load() || beforeStart || (afterEnd && !held)) {
+                if (lt.state == 1) lt.cancel = true;   // finish the start sequence first, then end it
+                else LiveEnd(lt, !g_liveOn.load() ? "live scenes switched off" : (afterEnd ? "the recorded scene ended" : "playback moved before the scene"));
+            }
+            if (held) lt.follow = false;
+        }
+        for (std::size_t i = 0; i < g_live.size();) { if (g_live[i].state >= 3 && !active(g_live[i].span)) g_live.erase(g_live.begin() + i); else i++; }
+        // 2. begin scenes whose recorded span is under the playhead
+        if (g_liveOn.load() && !g_travelBusy.load()) {
+            for (int si = 0; si < (int)spans.size(); si++) {
+                if (!active(si)) continue;
+                bool have = false; for (auto& lt : g_live) if (lt.span == si) { have = true; break; }
+                if (have || spans[si].ids.empty() || spans[si].ids.size() > 5) continue;
+                LiveThread lt; lt.span = si; lt.thread = spans[si].thread; lt.seen = now; lt.sh = std::make_shared<LiveShared>();
+                for (auto rid : spans[si].ids) lt.keys.push_back(KeyOfRecorded(rid));
+                for (auto& st : spans[si].stages) if (!st.anim.empty() && std::find(lt.animNames.begin(), lt.animNames.end(), st.anim) == lt.animNames.end()) lt.animNames.push_back(st.anim);
+                if (lt.animNames.empty()) continue;
+                Log(std::format("Live scene (thread {}): recorded scene found, {} actor(s), {} animation(s), first '{}'", lt.thread, lt.keys.size(), lt.animNames.size(), lt.animNames[0]));
+                g_live.push_back(std::move(lt));
+            }
+        }
+        // 3. drive every scene
+        for (std::size_t li = 0; li < g_live.size(); li++) {
+            LiveThread& lt = g_live[li];
+            if (lt.state == 0) {
+                bool all = true;
+                for (auto k : lt.keys) { auto* a = LiveActorFor(k); if (!a || !a->Is3DLoaded()) { all = false; break; } }
+                if (!all) { if (now - lt.seen > 25.0) LiveFail(lt, "the stand-ins for every actor of this scene did not appear in time"); continue; }
+                if (now - g_spawnAt.load() < 3.0) continue;
+                lt.actorIds.clear();
+                for (auto k : lt.keys) { auto* a = LiveActorFor(k); lt.actorIds.push_back(a->GetFormID()); a->EnableAI(true); }
+                float v[7];
+                if (!RecordedPose(lt.keys[0], sec, v)) { LiveFail(lt, "no recorded position for the first actor"); continue; }
+                lt.base[0] = v[0]; lt.base[1] = v[1]; lt.base[2] = v[2]; lt.baseYaw = v[5];
+                auto* xm = RE::TESForm::LookupByID<RE::TESBoundObject>(0x3B);
+                auto mref = xm ? pc->PlaceObjectAtMe(xm, false) : RE::NiPointer<RE::TESObjectREFR>{};
+                if (!mref) { LiveFail(lt, "could not create the scene centre marker"); continue; }
+                RegisterSpawn(mref.get());
+                lt.markerId = mref->GetFormID();
+                LiveSetMarker(lt);
+                LiveBuildSteps(lt);
+                lt.state = 1; lt.stepAt = now;
+                Log(std::format("Live scene (thread {}): starting through SexLab, centre ({:.0f},{:.0f},{:.0f}) facing {:.0f} deg", lt.thread, lt.base[0], lt.base[1], lt.base[2], lt.baseYaw * 57.29578f));
+            }
+            if (lt.state == 1) {
+                auto& sh = *lt.sh;
+                bool go = true;
+                if (lt.waiting) {
+                    if (!sh.stepDone.load()) {
+                        if (now - lt.stepAt > 25.0) { LiveFail(lt, "timed out at step: " + lt.steps[lt.step].label); lt.waiting = false; }
+                        go = false;
+                    } else {
+                        lt.waiting = false;
+                        if (sh.fail.load()) { std::string e; { std::lock_guard<std::mutex> lk(sh.mx); e = sh.err; } LiveFail(lt, e + " (step: " + lt.steps[lt.step].label + ")"); go = false; }
+                        else {
+                            lt.step++;
+                            if (lt.step >= (int)lt.steps.size()) {
+                                lt.state = 2; lt.readyAt = now + 5.0; lt.curAnim = 0; lt.curStage = 1; lt.followEv = -1;
+                                Log(std::format("Live scene (thread {}): SexLab started the scene", lt.thread));
+                                if (lt.cancel) LiveEnd(lt, "cancelled while starting");
+                                go = false;
+                            }
+                        }
+                    }
+                }
+                if (go && lt.state == 1) {
+                    sh.stepDone = false; lt.waiting = true; lt.stepAt = now;
+                    if (!lt.steps[lt.step].go()) { LiveFail(lt, "could not call SexLab at step: " + lt.steps[lt.step].label); lt.waiting = false; }
+                }
+                continue;
+            }
+            if (lt.state != 2) continue;
+            // running
+            auto& sh = *lt.sh;
+            const SceneSpan* sp = (lt.span >= 0 && lt.span < (int)spans.size()) ? &spans[lt.span] : nullptr;
+            const bool selected = (int)li == g_liveSel.load();
+            if (sp && lt.follow && now >= lt.readyAt) {
+                int k = -1; for (int i = 0; i < (int)sp->stages.size(); i++) if (sp->stages[i].t <= t) k = i;
+                if (k >= 0 && k != lt.followEv) {
+                    const auto& ev = sp->stages[k];
+                    int ai = 0; for (int i = 0; i < (int)lt.animNames.size(); i++) if (lt.animNames[i] == ev.anim) { ai = i; break; }
+                    if (ai != lt.curAnim) { LiveSend(lt, "SetAnimation", ArgInt(ai)); lt.curAnim = ai; }
+                    LiveSend(lt, "GoToStage", ArgInt(ev.stage)); lt.curStage = ev.stage; lt.followEv = k;
+                    lt.animNow = ev.anim;
+                    Log(std::format("Live scene (thread {}): following the recording to '{}' stage {}", lt.thread, ev.anim, ev.stage));
+                }
+            }
+            if (selected) {
+                const int req = g_liveReq.exchange(0);
+                if (req) {
+                    const int nA = (int)lt.animNames.size();
+                    switch (req) {
+                    case 1: lt.follow = false; lt.curStage++; LiveSend(lt, "GoToStage", ArgInt(lt.curStage)); break;
+                    case 2: lt.follow = false; if (lt.curStage > 1) lt.curStage--; LiveSend(lt, "GoToStage", ArgInt(lt.curStage)); break;
+                    case 3: case 4: if (nA > 1) { lt.follow = false; lt.curAnim = (lt.curAnim + (req == 3 ? 1 : nA - 1)) % nA; LiveSend(lt, "SetAnimation", ArgInt(lt.curAnim)); LiveSend(lt, "GoToStage", ArgInt(lt.curStage < 1 ? 1 : lt.curStage)); lt.animNow = lt.animNames[lt.curAnim]; } break;
+                    case 5: if (nA > 1) { lt.follow = false; lt.curAnim = (int)(std::fmod(now * 1000.0, 997.0)) % nA; LiveSend(lt, "SetAnimation", ArgInt(lt.curAnim)); LiveSend(lt, "GoToStage", ArgInt(lt.curStage < 1 ? 1 : lt.curStage)); lt.animNow = lt.animNames[lt.curAnim]; } break;
+                    case 6: lt.off[0] = lt.off[1] = lt.off[2] = 0.f; lt.yawOff = 0.f; LiveSetMarker(lt); lt.centerDirty = true; LiveSend(lt, "RestoreOffsets", ArgNone()); break;
+                    case 7: LiveSend(lt, "ChangePositions", ArgBool(false)); break;
+                    case 8: LiveSend(lt, "AdjustChange", ArgBool(false)); lt.adjActor = (lt.adjActor + 1) % std::max<int>(1, (int)lt.keys.size()); break;
+                    case 9: lt.follow = true; lt.followEv = -1; break;
+                    default: break;
+                    }
+                }
+                const float px = g_padX.load(), py = g_padY.load(), pz = g_padZ.load(), pr = g_padR.load();
+                if ((px != 0.f || py != 0.f || pz != 0.f || pr != 0.f)) {
+                    if (g_padTarget.load() == 0) {
+                        const float sp2 = 110.f * (float)dt;
+                        lt.off[0] += px * sp2; lt.off[1] += py * sp2; lt.off[2] += pz * sp2; lt.yawOff += pr * 0.8f * (float)dt;
+                        LiveSetMarker(lt); lt.centerDirty = true;
+                    } else if (now - lt.lastCmd > 0.35 && lt.cmds.empty()) {
+                        if (py != 0.f) LiveSend(lt, "AdjustForward", ArgBool2(py < 0.f, false));
+                        else if (px != 0.f) LiveSend(lt, "AdjustSideways", ArgBool2(px < 0.f, false));
+                        else if (pz != 0.f) LiveSend(lt, "AdjustUpward", ArgBool2(pz < 0.f, false));
+                    }
+                }
+            }
+            if (lt.centerDirty && now - lt.centerAt > 0.3 && lt.cmds.size() < 3) {
+                lt.centerDirty = false; lt.centerAt = now;
+                const std::uint32_t mid = lt.markerId;
+                LiveSend(lt, "CenterOnObject", [mid](VArr& d) {
+                    auto* m = RE::TESForm::LookupByID<RE::TESObjectREFR>(mid); if (!m) return false;
+                    d.resize(2); RE::TESObjectREFR* mp = m; d[0].Pack(mp); d[1].SetBool(true); return true; });
+            }
+            // send one queued command at a time, a little apart: SexLab's own functions stop and restart its update loop
+            if (now >= lt.readyAt && !lt.cmds.empty() && now - lt.lastCmd > 0.4) {
+                if (sh.cmdBusy.load() && now - lt.lastCmd < 10.0) continue;
+                auto cmd = std::move(lt.cmds.front()); lt.cmds.pop_front();
+                sh.cmdBusy = true; lt.lastCmd = now;
+                auto shp = lt.sh;
+                if (!VmCall(sh.ctrl, cmd.fn.c_str(), cmd.args, [shp](RE::BSScript::Variable&) { shp->cmdBusy = false; })) { sh.cmdBusy = false; Log("Live scene: could not send " + cmd.fn); }
+            }
+        }
+        // status text for the controls
+        {
+            std::string info;
+            if (g_live.empty()) info = g_liveOn.load() ? "No live scene at this moment.\nLive scenes start by themselves where the recording has a SexLab scene." : "Live scenes are off.";
+            for (std::size_t li = 0; li < g_live.size(); li++) {
+                auto& lt = g_live[li];
+                const char* st = lt.state == 0 ? "waiting for actors" : lt.state == 1 ? "starting" : lt.state == 2 ? "running" : lt.state == 3 ? "FAILED (bones play instead)" : "ended";
+                info += std::format("{}Scene {}: {}\n  {} stage {}{}\n", (int)li == g_liveSel.load() ? "> " : "  ", lt.thread, st, lt.animNow.empty() ? (lt.animNames.empty() ? "" : lt.animNames[0]) : lt.animNow, lt.curStage, lt.follow ? "" : " (manual)");
+            }
+            std::lock_guard<std::mutex> lk(g_liveMx);
+            g_liveInfo = std::move(info);
+        }
+    }
+    void LiveShutdown() {   // game thread: end every scene (the stand-ins are removed right after)
+        for (auto& lt : g_live) if (lt.state <= 2) { if (lt.state == 1) { lt.cancel = true; for (auto id : lt.actorIds) if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id)) a->EnableAI(false); if (lt.markerId) { if (auto* m = RE::TESForm::LookupByID<RE::TESObjectREFR>(lt.markerId)) { m->Disable(); m->SetDelete(true); } lt.markerId = 0; } lt.state = 4; } else LiveEnd(lt, "playback stopped"); }
+        g_live.clear();
+        g_padX = 0; g_padY = 0; g_padZ = 0; g_padR = 0;
     }
 
     // ================= Scene solver: stay on the surface, and line the canals up =================
@@ -1361,8 +1753,8 @@ namespace {
         auto* cell = pc->GetParentCell(); if (!cell) return;
         struct Ent { std::uint32_t id; RE::Actor* a; std::string bq; };
         std::vector<Ent> ents;
-        if (auto r = g_standIn.get()) if (auto* a = r->As<RE::Actor>(); a && a->Is3DLoaded()) ents.push_back({ 0u, a, std::string("Skyrim.esm|7") });
-        for (auto& c : g_crowd) if (auto r = c.h.get()) if (auto* a = r->As<RE::Actor>(); a && a->Is3DLoaded()) {
+        if (!IsLiveActor(0)) if (auto r = g_standIn.get()) if (auto* a = r->As<RE::Actor>(); a && a->Is3DLoaded()) ents.push_back({ 0u, a, std::string("Skyrim.esm|7") });
+        for (auto& c : g_crowd) if (!IsLiveActor(c.id)) if (auto r = c.h.get()) if (auto* a = r->As<RE::Actor>(); a && a->Is3DLoaded()) {
             std::string bq; { std::lock_guard<std::mutex> lk(g_mx); auto it = g_actors.find(c.id); if (it != g_actors.end()) bq = it->second.bq; }
             ents.push_back({ c.id, a, bq });
         }
@@ -1681,7 +2073,7 @@ namespace {
         Log("Camera released");
         NewTimelineShow(false);
         EvSet("DirectorMode_PlaybackActive", false);
-        SKSE::GetTaskInterface()->AddTask([] { UnparkPlayer(); RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); });
+        SKSE::GetTaskInterface()->AddTask([] { LiveShutdown(); UnparkPlayer(); RemoveStandIn(); RestoreNpcs(); FixCameraAngles("after"); });
         if (g_auto.load()) ReturnHome();
     }
     // Recorder and Editor are separate plugins: they share these named events so only one of them works at a time.
@@ -1934,6 +2326,29 @@ namespace {
         for (std::size_t i = 0; i < cs.size() && i < 40; i++) g_lightCands.push_back(cs[i].l);
         Log(std::format("Camera light: {} candidate lights found", (int)g_lightCands.size()));
     }
+    std::atomic<float> g_lightBr{ 1.0f }, g_lightHue{ 0.12f }, g_lightSat{ 0.0f };
+    void LightColor(float h, float sv, float out[3]) {   // hue 0-1, saturation 0-1, full value
+        h = h - std::floor(h); const float x = h * 6.f; const int i = (int)x; const float f = x - (float)i;
+        const float p = 1.f - sv, q = 1.f - sv * f, t2 = 1.f - sv * (1.f - f);
+        switch (i % 6) { case 0: out[0] = 1; out[1] = t2; out[2] = p; break; case 1: out[0] = q; out[1] = 1; out[2] = p; break; case 2: out[0] = p; out[1] = 1; out[2] = t2; break;
+        case 3: out[0] = p; out[1] = q; out[2] = 1; break; case 4: out[0] = t2; out[1] = p; out[2] = 1; break; default: out[0] = 1; out[1] = p; out[2] = q; break; }
+    }
+    void ApplyLightTint(RE::NiAVObject* o) {   // brightness / hue / saturation on the lights of the camera light's model
+        static std::map<RE::NiLight*, std::array<float, 4>> orig; static int logged = 0;
+        std::function<void(RE::NiAVObject*)> walk = [&](RE::NiAVObject* n) {
+            if (!n) return;
+            if (auto* L = netimmerse_cast<RE::NiLight*>(n)) {
+                auto& rt = L->GetLightRuntimeData();
+                if (!orig.count(L)) orig[L] = { rt.diffuse.red, rt.diffuse.green, rt.diffuse.blue, rt.fade };
+                const auto& og = orig[L]; const float mx = std::max(og[0], std::max(og[1], std::max(og[2], 0.01f)));
+                float c[3]; LightColor(g_lightHue.load(), g_lightSat.load(), c);
+                rt.diffuse.red = c[0] * mx; rt.diffuse.green = c[1] * mx; rt.diffuse.blue = c[2] * mx; rt.fade = og[3] * g_lightBr.load();
+                if (logged < 1) { logged++; Log("Camera light: brightness / colour sliders are applied to the light's own node"); }
+            }
+            if (auto* nn = n->AsNode()) for (auto& ch : nn->GetChildren()) walk(ch.get());
+        };
+        walk(o);
+    }
     void UpdateCamLight() {   // game thread
         auto drop = [] { if (auto r = g_lightRef.get()) { r->Disable(); r->SetDelete(true); } g_lightRef.reset(); };
         if (!g_camLight.load()) { if (g_lightRef.get()) drop(); return; }
@@ -1953,7 +2368,7 @@ namespace {
         if (auto r = g_lightRef.get()) {
             const RE::NiPoint3 p{ (float)(g_lastP[0] + g_lastFwd[0] * 25.0), (float)(g_lastP[1] + g_lastFwd[1] * 25.0), (float)(g_lastP[2] + g_lastFwd[2] * 25.0) };
             r->data.location = p;
-            if (auto* o = r->Get3D()) { o->local.translate = p; RE::NiUpdateData ud{}; o->Update(ud); }
+            if (auto* o = r->Get3D()) { o->local.translate = p; ApplyLightTint(o); RE::NiUpdateData ud{}; o->Update(ud); }
         }
     }
     void Tick() {
@@ -1985,7 +2400,7 @@ namespace {
                 RE::NiUpdateData ud{}; root->Update(ud);
             }
             if (g_parked.on) HidePlayerModel(true);
-            if (!g_travelBusy.load()) { UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); UpdateProps(g_pos.load()); SolveScene(g_pos.load()); UpdateCamLight(); }
+            if (!g_travelBusy.load()) { UpdateLive(g_pos.load(), dtTick); UpdateStandIn(g_pos.load()); UpdateCrowd(g_pos.load()); UpdateProps(g_pos.load()); SolveScene(g_pos.load()); UpdateCamLight(); }
             if (g_tlReopenAt > 0 && NowSec() > g_tlReopenAt) { g_tlReopenAt = 0; g_tlWasOpen = false; TimelineShow(true); }
             ++g_ticks;
             if (now - g_lastDiag > 2.0) {
@@ -2202,7 +2617,12 @@ namespace {
     std::atomic<float> g_nlX{ 960.f }, g_nlY{ 1000.f }, g_nlW{ 1920.f }, g_nlH{ 1080.f };
     std::atomic<bool> g_nlPress{ false }, g_nlHeld{ false };
     bool g_nlDrag = false;
-    bool NlInBand(float y) { return y >= g_nlH.load() - 100.f; }
+    std::atomic<bool> g_nlPanel{ false };
+    std::atomic<float> g_nlPx0{ 0.f }, g_nlPy0{ 0.f }, g_nlPx1{ 0.f }, g_nlPy1{ 0.f };
+    bool NlHit(float x, float y) {   // the bottom bar, or the controls panel above it while that is open
+        if (y >= g_nlH.load() - 100.f) return true;
+        return g_nlPanel.load() && x >= g_nlPx0.load() && x <= g_nlPx1.load() && y >= g_nlPy0.load() && y <= g_nlPy1.load();
+    }
     void __stdcall RenderNewTimeline() {
         using namespace ImGuiMCP;
         if (!g_newTimeWin) return;
@@ -2222,7 +2642,7 @@ namespace {
         char tb[96]; std::snprintf(tb, sizeof tb, "%s   %.1f / %.1f s   %.2fx", g_paused.load() ? "PAUSED" : "PLAYING", pos, len, g_speed);
         ImDrawListManager::AddText(dl, ImVec2(bx0, ty - 24.f), IM_COL32(235, 235, 240, 255), tb);
         struct Btn { const char* t; int act; };
-        const Btn btns[] = { { g_paused.load() ? "Resume" : "Pause", 0 }, { "-5 s", 1 }, { "+5 s", 2 }, { "0.5x", 3 }, { "1x", 4 }, { "2x", 5 }, { "Stop", 6 } };
+        const Btn btns[] = { { g_paused.load() ? "Resume" : "Pause", 0 }, { "-5 s", 1 }, { "+5 s", 2 }, { "0.5x", 3 }, { "1x", 4 }, { "2x", 5 }, { "Controls", 7 }, { "Stop", 6 } };
         const float bw = 70.f, bh = 28.f, by = H - 50.f; float bx = bx0;
         const bool press = g_nlPress.exchange(false);
         const bool held = g_nlHeld.load();
@@ -2243,11 +2663,123 @@ namespace {
                 case 4: g_speed = 1.f; break;
                 case 5: g_speed = 2.f; break;
                 case 6: SKSE::GetTaskInterface()->AddTask([] { Stop(); }); break;
+                case 7: g_nlPanel = !g_nlPanel.load(); break;
                 }
             }
             bx += bw + 8.f;
         }
         ImDrawListManager::AddText(dl, ImVec2(bx + 12.f, by + 6.f), IM_COL32(170, 175, 190, 255), "Move the mouse onto this bar to use it. Hold Shift to steer the free camera.");
+        // ---- Controls panel: scene movement pad, SexLab scene buttons, light and camera
+        float padv[4] = { 0.f, 0.f, 0.f, 0.f };   // right, forward, up, turn
+        if (g_nlPanel.load()) {
+            const float pw = std::min(W * 0.88f, 940.f), ph = 320.f, px0 = std::max(4.f, (W - pw) * 0.5f), py0 = H - 100.f - ph - 6.f;
+            g_nlPx0 = px0; g_nlPy0 = py0; g_nlPx1 = px0 + pw; g_nlPy1 = py0 + ph;
+            ImDrawListManager::AddRectFilled(dl, ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), IM_COL32(8, 8, 12, 210), 8.f, 0);
+            const float colW = (pw - 40.f) / 3.f;
+            const float ax = px0 + 10.f, bxc = ax + colW + 10.f, cxc = bxc + colW + 10.f;
+            const unsigned int cTxt = IM_COL32(240, 240, 245, 255), cDim = IM_COL32(170, 175, 190, 255), cHead = IM_COL32(120, 190, 245, 255);
+            auto inR = [&](float x, float y, float w, float h) { return cx >= x && cx <= x + w && cy >= y && cy <= y + h; };
+            auto button = [&](float x, float y, float w, float h, const char* t, bool on) -> bool {
+                const bool o = inR(x, y, w, h);
+                ImDrawListManager::AddRectFilled(dl, ImVec2(x, y), ImVec2(x + w, y + h), on ? IM_COL32(60, 125, 85, 255) : (o ? IM_COL32(95, 120, 160, 255) : IM_COL32(52, 56, 70, 255)), 5.f, 0);
+                const ImVec2 ts = CalcTextSize(t);
+                ImDrawListManager::AddText(dl, ImVec2(x + (w - ts.x) * 0.5f, y + (h - ts.y) * 0.5f), cTxt, t);
+                return press && o;
+            };
+            auto arrow = [&](float x, float y, int dir, float sz, unsigned int col) {   // 0 up, 1 down, 2 left, 3 right
+                if (dir == 0) ImDrawListManager::AddTriangleFilled(dl, ImVec2(x, y - sz), ImVec2(x - sz, y + sz), ImVec2(x + sz, y + sz), col);
+                else if (dir == 1) ImDrawListManager::AddTriangleFilled(dl, ImVec2(x, y + sz), ImVec2(x - sz, y - sz), ImVec2(x + sz, y - sz), col);
+                else if (dir == 2) ImDrawListManager::AddTriangleFilled(dl, ImVec2(x - sz, y), ImVec2(x + sz, y - sz), ImVec2(x + sz, y + sz), col);
+                else ImDrawListManager::AddTriangleFilled(dl, ImVec2(x + sz, y), ImVec2(x - sz, y - sz), ImVec2(x - sz, y + sz), col);
+            };
+            auto arrowBtn = [&](float x, float y, float w, float h, int dir) -> bool {   // held while the mouse button is down on it
+                const bool on = held && inR(x, y, w, h);
+                ImDrawListManager::AddRectFilled(dl, ImVec2(x, y), ImVec2(x + w, y + h), on ? IM_COL32(60, 125, 85, 255) : (inR(x, y, w, h) ? IM_COL32(95, 120, 160, 255) : IM_COL32(52, 56, 70, 255)), 8.f, 0);
+                arrow(x + w * 0.5f, y + h * 0.5f, dir, 10.f, cTxt);
+                return on;
+            };
+            auto holdText = [&](float x, float y, float w, float h, const char* t) -> bool {
+                const bool on = held && inR(x, y, w, h);
+                ImDrawListManager::AddRectFilled(dl, ImVec2(x, y), ImVec2(x + w, y + h), on ? IM_COL32(60, 125, 85, 255) : (inR(x, y, w, h) ? IM_COL32(95, 120, 160, 255) : IM_COL32(52, 56, 70, 255)), 5.f, 0);
+                const ImVec2 ts = CalcTextSize(t);
+                ImDrawListManager::AddText(dl, ImVec2(x + (w - ts.x) * 0.5f, y + (h - ts.y) * 0.5f), cTxt, t);
+                return on;
+            };
+            auto slider = [&](int id, float x, float y, float w, const char* name, std::atomic<float>& v, float lo, float hi) {
+                static int owner = 0;
+                char lb[64]; std::snprintf(lb, sizeof lb, "%s  %.2f", name, v.load());
+                ImDrawListManager::AddText(dl, ImVec2(x, y), cDim, lb);
+                const float ty2 = y + 20.f;
+                ImDrawListManager::AddRectFilled(dl, ImVec2(x, ty2), ImVec2(x + w, ty2 + 8.f), IM_COL32(70, 72, 84, 255), 4.f, 0);
+                if (press && inR(x - 6.f, y, w + 12.f, 30.f)) owner = id;
+                if (!held && owner == id) owner = 0;
+                if (owner == id && held) v = lo + std::clamp((cx - x) / w, 0.f, 1.f) * (hi - lo);
+                const float f2 = std::clamp((v.load() - lo) / (hi - lo), 0.f, 1.f);
+                ImDrawListManager::AddRectFilled(dl, ImVec2(x, ty2), ImVec2(x + w * f2, ty2 + 8.f), IM_COL32(90, 170, 235, 255), 4.f, 0);
+                ImDrawListManager::AddCircleFilled(dl, ImVec2(x + w * f2, ty2 + 4.f), 8.f, IM_COL32(240, 240, 245, 255), 14);
+            };
+            // column A: move
+            ImDrawListManager::AddText(dl, ImVec2(ax, py0 + 8.f), cHead, "Move");
+            { const float tw = (colW - 8.f) * 0.5f;
+              if (button(ax, py0 + 28.f, tw, 26.f, "Whole scene", g_padTarget.load() == 0)) g_padTarget = 0;
+              if (button(ax + tw + 8.f, py0 + 28.f, tw, 26.f, "One actor", g_padTarget.load() == 1)) g_padTarget = 1; }
+            { const float cell = 58.f, gx = ax + (colW - 3.f * cell) * 0.5f, gy = py0 + 62.f;
+              if (arrowBtn(gx + cell + 3.f, gy + 3.f, cell - 6.f, cell - 6.f, 0)) padv[2] += 1.f;        // up
+              if (arrowBtn(gx + 3.f, gy + cell + 3.f, cell - 6.f, cell - 6.f, 2)) padv[0] -= 1.f;        // left
+              if (arrowBtn(gx + 2.f * cell + 3.f, gy + cell + 3.f, cell - 6.f, cell - 6.f, 3)) padv[0] += 1.f;   // right
+              if (arrowBtn(gx + cell + 3.f, gy + 2.f * cell + 3.f, cell - 6.f, cell - 6.f, 1)) padv[2] -= 1.f;   // down
+              const float ccx = gx + 1.5f * cell, ccy = gy + 1.5f * cell, r = 27.f;   // round forward / back button, split in half
+              const bool inC = (cx - ccx) * (cx - ccx) + (cy - ccy) * (cy - ccy) <= r * r;
+              const bool fw = held && inC && cy < ccy, bk = held && inC && cy >= ccy;
+              ImDrawListManager::AddCircleFilled(dl, ImVec2(ccx, ccy), r, inC ? IM_COL32(95, 120, 160, 255) : IM_COL32(52, 56, 70, 255), 28);
+              ImDrawListManager::AddRectFilled(dl, ImVec2(ccx - r + 3.f, ccy - 1.f), ImVec2(ccx + r - 3.f, ccy + 1.f), IM_COL32(8, 8, 12, 255), 0.f, 0);
+              arrow(ccx, ccy - 12.f, 0, 8.f, fw ? IM_COL32(110, 230, 150, 255) : cTxt);
+              arrow(ccx, ccy + 12.f, 1, 8.f, bk ? IM_COL32(110, 230, 150, 255) : cTxt);
+              if (fw) padv[1] += 1.f; if (bk) padv[1] -= 1.f; }
+            { const float tw = (colW - 16.f) / 3.f, ty3 = py0 + 244.f;
+              if (holdText(ax, ty3, tw, 26.f, "Turn L")) padv[3] -= 1.f;
+              if (holdText(ax + tw + 8.f, ty3, tw, 26.f, "Turn R")) padv[3] += 1.f;
+              if (button(ax + 2.f * (tw + 8.f), ty3, tw, 26.f, "Reset", false)) g_liveReq = 6; }
+            ImDrawListManager::AddText(dl, ImVec2(ax, py0 + 276.f), cDim, "Up / down = height. Round button = forward / back.");
+            ImDrawListManager::AddText(dl, ImVec2(ax, py0 + 294.f), cDim, "Moves the scene centre; SexLab re-aligns the actors.");
+            // column B: scene
+            ImDrawListManager::AddText(dl, ImVec2(bxc, py0 + 8.f), cHead, "Scene (SexLab)");
+            { std::string info; { std::lock_guard<std::mutex> lk(g_liveMx); info = g_liveInfo; }
+              float ly = py0 + 28.f; std::size_t a0 = 0; int lines = 0;
+              while (a0 <= info.size() && lines < 4) { auto e = info.find('\n', a0); std::string ln = info.substr(a0, e == std::string::npos ? std::string::npos : e - a0); if (!ln.empty()) { ImDrawListManager::AddText(dl, ImVec2(bxc, ly), cTxt, ln.c_str()); ly += 17.f; lines++; } if (e == std::string::npos) break; a0 = e + 1; } }
+            { const float bw2 = (colW - 8.f) * 0.5f, bh2 = 28.f; float y0 = py0 + 104.f; const float x2 = bxc + bw2 + 8.f;
+              if (button(bxc, y0, bw2, bh2, g_liveOn.load() ? "Live: on" : "Live: off", g_liveOn.load())) g_liveOn = !g_liveOn.load();
+              if (button(x2, y0, bw2, bh2, "Hold at end", g_liveHold.load())) g_liveHold = !g_liveHold.load();
+              y0 += 34.f;
+              if (button(bxc, y0, bw2, bh2, "< Stage", false)) g_liveReq = 2;
+              if (button(x2, y0, bw2, bh2, "Stage >", false)) g_liveReq = 1;
+              y0 += 34.f;
+              if (button(bxc, y0, bw2, bh2, "< Animation", false)) g_liveReq = 4;
+              if (button(x2, y0, bw2, bh2, "Animation >", false)) g_liveReq = 3;
+              y0 += 34.f;
+              if (button(bxc, y0, bw2, bh2, "Random", false)) g_liveReq = 5;
+              if (button(x2, y0, bw2, bh2, "Swap positions", false)) g_liveReq = 7;
+              y0 += 34.f;
+              if (button(bxc, y0, bw2, bh2, "Next actor", false)) g_liveReq = 8;
+              if (button(x2, y0, bw2, bh2, "Follow recording", false)) g_liveReq = 9; }
+            // column C: light and camera
+            ImDrawListManager::AddText(dl, ImVec2(cxc, py0 + 8.f), cHead, "Light and camera");
+            { const bool lon = g_camLight.load();
+              if (button(cxc, py0 + 28.f, colW, 26.f, lon ? "Camera light: on" : "Camera light: off", lon)) g_camLight = !lon; }
+            slider(1, cxc, py0 + 62.f, colW, "Brightness", g_lightBr, 0.f, 4.f);
+            slider(2, cxc, py0 + 94.f, colW, "Colour", g_lightHue, 0.f, 1.f);
+            slider(3, cxc, py0 + 126.f, colW, "Saturation", g_lightSat, 0.f, 1.f);
+            { static const char* nm[CM_COUNT] = { "Recorded", "Free fly", "First", "Behind", "Lag", "Side L", "Side R", "Face" };
+              const float bw3 = (colW - 8.f) * 0.5f, bh3 = 26.f; float y3 = py0 + 164.f;
+              for (int m = 0; m < CM_COUNT; m++) {
+                  const float xx = cxc + (m % 2) * (bw3 + 8.f), yy = y3 + (m / 2) * 30.f;
+                  if (button(xx, yy, bw3, bh3, nm[m], g_camMode == m)) g_camMode = m;
+              }
+              y3 += 4 * 30.f;
+              if (button(cxc, y3, bw3, bh3, "Fly speed -", false)) g_flySpeed = std::max(20.f, g_flySpeed / 1.25f);
+              if (button(cxc + bw3 + 8.f, y3, bw3, bh3, "Fly speed +", false)) g_flySpeed = std::min(8000.f, g_flySpeed * 1.25f); }
+        }
+        g_padX = padv[0]; g_padY = padv[1]; g_padZ = padv[2]; g_padR = padv[3];
         ImDrawListManager::AddTriangleFilled(dl, ImVec2(cx, cy), ImVec2(cx + 13.f, cy + 9.f), ImVec2(cx + 4.f, cy + 14.f), IM_COL32(255, 255, 255, 255));
     }
     bool __stdcall OnRadialKey(RE::InputEvent* ev) {
@@ -2263,7 +2795,7 @@ namespace {
             if (e->eventType != RE::INPUT_EVENT_TYPE::kButton) continue;
             auto b = e->AsButtonEvent();
             if (b && b->GetDevice() == RE::INPUT_DEVICE::kMouse && b->GetIDCode() == 0 && g_newTimeWin && g_newTimeWin->IsOpen.load() && g_play.load() && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
-                if (b->IsDown() && NlInBand(g_nlY.load())) { g_nlPress = true; g_nlHeld = true; return true; }
+                if (b->IsDown() && NlHit(g_nlX.load(), g_nlY.load())) { g_nlPress = true; g_nlHeld = true; return true; }
                 if (b->IsUp() && g_nlHeld.exchange(false)) return true;
             }
             if (b && b->GetDevice() == RE::INPUT_DEVICE::kMouse && b->IsDown() && g_play.load() && g_camMode == CM_FREE && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {   // Shift + wheel = fly speed
@@ -2285,7 +2817,7 @@ namespace {
     void Tip(const char* t) { using namespace ImGuiMCP; if (IsItemHovered()) SetTooltip("%s", t); }
     void __stdcall RenderPagePlayback() {
         using namespace ImGuiMCP;
-        Text("Director Mode: Editor 0.30.0");
+        Text("Director Mode: Editor 0.31.0");
         TextWrapped("Recordings folder: %s", RecDir().string().c_str());
         if (Button("Rescan")) Rescan();
         if (g_recs.empty()) TextWrapped("No .dmz or .jsonl recordings found yet.");
@@ -2325,8 +2857,14 @@ namespace {
             SliderFloat("Speed", &g_speed, 0.1f, 4.0f);
             bool cl = g_camLight.load(); if (Checkbox("Light on the camera", &cl)) g_camLight = cl;
             Tip("A plain light that follows the camera so dark scenes can be filmed. It is removed when playback ends.");
-            SameLine(); if (Button("Next light")) g_lightPick = g_lightPick.load() + 1;
-            Tip("Try the next candidate light if this one is too weak, too strong or the wrong colour. The log shows which one is used.");
+            { float lb = g_lightBr.load(), lh = g_lightHue.load(), ls = g_lightSat.load();
+              if (SliderFloat("Light brightness", &lb, 0.f, 4.f, "%.2f")) g_lightBr = lb;
+              if (SliderFloat("Light colour", &lh, 0.f, 1.f, "%.2f")) g_lightHue = lh;
+              if (SliderFloat("Light saturation", &ls, 0.f, 1.f, "%.2f")) g_lightSat = ls; }
+            Tip("Brightness, colour and saturation of the camera light. The same sliders are in the Controls panel of the timeline bar.");
+            { bool lv = g_liveOn.load(); if (Checkbox("Play recorded SexLab scenes through SexLab (live)", &lv)) g_liveOn = lv;
+              Tip("When the recording has a SexLab scene, SexLab itself plays it on the stand-ins. The recorded bone playback keeps going as the fallback.");
+              bool lh2 = g_liveHold.load(); if (Checkbox("Keep the live scene going after the recorded scene ends", &lh2)) g_liveHold = lh2; }
             if (Button("New timeline on / off")) NewTimelineShow(!(g_newTimeWin && g_newTimeWin->IsOpen.load()));
             Tip("The new timeline is a bar at the bottom of the screen. It opens by itself when playback starts and never pauses the game.");
             SameLine(); if (Button("Old timeline window")) { if (g_timeWin) g_timeWin->IsOpen = true; }
@@ -2398,7 +2936,7 @@ namespace {
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     SKSE::Init(skse);
-    Log("Director Mode: Editor 0.30.0 loaded");
+    Log("Director Mode: Editor 0.31.0 loaded");
     {
         std::error_code oec;
         if (fs::exists("Data\\SKSE\\Plugins\\DirectorEditor.dll", oec))
@@ -2413,7 +2951,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
         }
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
             EvSet("DirectorMode_PlaybackActive", false);
-            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.30.0\n"; }
+            { std::error_code ec; fs::create_directories(EdDir(), ec); std::ofstream vf(EdDir() / "version.txt", std::ios::trunc); vf << "0.31.0\n"; }
             Rescan();
             LoadStart();
             if (SKSEMenuFramework::IsInstalled()) {

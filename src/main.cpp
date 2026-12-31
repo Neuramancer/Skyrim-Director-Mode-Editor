@@ -1227,6 +1227,9 @@ namespace {
         }
     }
 
+#ifdef GetObject
+#undef GetObject   // the Windows macro would turn Variable::GetObject into GetObjectW
+#endif
     // ================= Live SexLab scenes =================
     // A recorded SexLab scene can be played by SexLab itself on the stand-ins: the same animation and stage, started through SexLab's own API, so SexLab,
     // PPA, BJ Physics, lip sync and the rest drive the bodies exactly as in the game. The recorded bone playback stays as the fallback: it keeps driving
